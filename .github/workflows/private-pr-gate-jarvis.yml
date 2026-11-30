@@ -216,6 +216,29 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      # Phase 3 PR B: the PR's stamped Brain-Impact declaration is re-validated
+      # against its diff and the brain it leaves behind (service/brain_check.py,
+      # landed with the brain wiring). A mismatch fails Verify, and the checker's
+      # output flows into the failure comment on the private PR like every check.
+      - name: Repo brain declaration
+        working-directory: jarvis
+        env:
+          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+        run: |
+          . "$RUNNER_TEMP/gate/check.sh"
+          brain_check_step() {
+            # brain_check.py diffs against origin/main and reads base files at the
+            # merge base. The checkout above is a detached head with credentials
+            # stripped (persist-credentials: false), so fetch main explicitly; the
+            # token travels in a per-command header only — nothing is written to
+            # .git/config, where the PR's own code could find it.
+            local auth
+            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" \
+              fetch -q origin +refs/heads/main:refs/remotes/origin/main || return 1
+            python3 service/scripts/check_brain.py --pr "${{ matrix.pr }}" --repo-dir .
+          }
+          check "Repo brain declaration" brain_check_step
 
       - name: Python service (3.12)
         working-directory: jarvis
