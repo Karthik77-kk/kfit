@@ -172,6 +172,42 @@ jobs:
           fi
           echo "Changed files: $(echo "$FILES" | wc -l)"
 
+      # Phase 3B: the PR's stamped Brain-Impact declaration is re-validated
+      # against its diff and the brain it leaves behind (kfit-app brain, live
+      # since kfit-app PR #433; the checker lives in JARVIS,
+      # service/scripts/check_brain.py, generalised in JARVIS PR #363 to take
+      # --repo). A mismatch fails Verify. The JARVIS checkout supplies only
+      # the checker — the check runs in the kfit-app checkout, so a PR cannot
+      # weaken its own checker by editing the script it is checked with.
+      # Runs for docs-only PRs too: no `if:` gate, unlike the analyze/test steps.
+      - name: Check out the brain checker (JARVIS)
+        uses: actions/checkout@v7
+        with:
+          repository: Karthik77-kk/JARVIS
+          ref: main
+          path: jarvis
+          token: ${{ secrets.JARVIS_REPO_TOKEN }}
+          persist-credentials: false
+          # Only the script is needed; no history, no PR code from JARVIS.
+          fetch-depth: 1
+
+      - name: Repo brain declaration
+        env:
+          GH_TOKEN: ${{ secrets.KFIT_APP_TOKEN }}
+        run: |
+          set -euo pipefail
+          # check_brain.py diffs against origin/main and reads base files at
+          # the merge base. The checkout above is a detached head with
+          # credentials stripped (persist-credentials: false), so fetch main
+          # explicitly; the token travels in a per-command header only —
+          # nothing is written to .git/config, where the PR's own code could
+          # find it.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q origin +refs/heads/main:refs/remotes/origin/main
+          python3 jarvis/service/scripts/check_brain.py \
+            --pr "${{ matrix.pr }}" --repo-dir . --repo "$PRIVATE_REPO"
+
       - name: Secret scan (no hardcoded credentials in lib/, test/, or workflows)
         run: |
           # HF tokens, GitHub PATs, AWS keys, Google/Gemini API keys, private keys.
