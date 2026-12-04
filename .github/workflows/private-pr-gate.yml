@@ -208,7 +208,15 @@ jobs:
           python3 jarvis/service/scripts/check_brain.py \
             --pr "${{ matrix.pr }}" --repo-dir . --repo "$PRIVATE_REPO"
 
-      - name: Secret scan (no hardcoded credentials in lib/, test/, or workflows)
+      # The JARVIS checkout above exists only to supply check_brain.py.
+      # Left in the workspace, its Dart app (jarvis/apps/mobile) is scanned
+      # by `flutter analyze` below against THIS repo's pubspec, and its
+      # warning-level diagnostics fail the gate (PR #437: analyze exit 1
+      # with jarvis/ present, exit 0 without). Remove it before any
+      # Flutter step runs.
+      - name: Remove the brain checker checkout
+        run: rm -rf jarvis
+        - name: Secret scan (no hardcoded credentials in lib/, test/, or workflows)
         run: |
           # HF tokens, GitHub PATs, AWS keys, Google/Gemini API keys, private keys.
           # Covers lib/ + test/ (Dart source/tests) AND .github/ (CI workflows) —
