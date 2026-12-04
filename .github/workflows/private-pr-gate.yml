@@ -216,7 +216,7 @@ jobs:
       # Flutter step runs.
       - name: Remove the brain checker checkout
         run: rm -rf jarvis
-        - name: Secret scan (no hardcoded credentials in lib/, test/, or workflows)
+      - name: Secret scan (no hardcoded credentials in lib/, test/, or workflows)
         run: |
           # HF tokens, GitHub PATs, AWS keys, Google/Gemini API keys, private keys.
           # Covers lib/ + test/ (Dart source/tests) AND .github/ (CI workflows) —
