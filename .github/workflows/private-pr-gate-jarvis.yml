@@ -10,11 +10,11 @@ name: Private PR Quality Gate (JARVIS)
 #                  that only took in main re-runs Python/rules/guards, but
 #                  skips Flutter and the native self-test when its
 #                  apps/mobile/ tree matches one they passed on (main's
-#                  service/scripts/gate_plan.py, JARVIS record 0367)
+#                  service/scripts/gate_plan.py, JARVIS record 0370)
 #   3. merge     – squash-merge green PRs, update PRs that are behind main
 #                  (strict protection), fix green PRs whose only conflicts
 #                  are documentation (main's service/doc_conflicts.py,
-#                  record 0368), re-gate updated PRs at once, then send
+#                  record 0371), re-gate updated PRs at once, then send
 #                  jarvis-release to build_jarvis_apk.yml
 #
 # Several PRs are checked at once: each PR has its own concurrency group, and
@@ -53,7 +53,7 @@ on:
     types: [private-pr-quality-jarvis, jarvis-pr-gate]
 
 concurrency:
-  # One queue per PR (record 0367), so different PRs are checked at the same time;
+  # One queue per PR (record 0370), so different PRs are checked at the same time;
   # runs without a PR number share the "all" queue. GitHub keeps one waiting run
   # per queue, and a newer request for the same PR replaces it: harmless, the
   # newer run checks the same head. Not cancel-in-progress: a running check is
@@ -102,8 +102,8 @@ jobs:
           PRS=$(gh pr list --repo "$PRIVATE_REPO" --state open --base main \
                   --json number,headRefOid,baseRefOid,isDraft --limit 50)
           NOW=$(date -u +%s)
-          # When this run was requested (it may have waited in its queue since). A verdict
-          # given after that already answers a request for one PR (record 0367).
+          # When this run was requested (it may have waited in its queue since). A check that
+          # started after that already answers a request for one PR (record 0370).
           REQUESTED_AT=$(GH_TOKEN="$KFIT_TOKEN" gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
                            --jq .created_at 2>/dev/null || true)
           REQ=$(date -u -d "${REQUESTED_AT:-now}" +%s 2>/dev/null || echo "$NOW")
@@ -174,7 +174,7 @@ jobs:
     strategy:
       fail-fast: false
       # Each job is its own VM; four at once keeps a 'run everything' poll from queueing a
-      # claimed head past the 45-minute stale mark (record 0367).
+      # claimed head past the 45-minute stale mark (record 0370).
       max-parallel: 4
       matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
     steps:
@@ -546,7 +546,7 @@ jobs:
         run: |
           OK_DESC="Passed on the public kfit runner"
           if [ "$MODE" = "recheck" ]; then
-            # Say which results were kept, so a reader can tell this from a full run (record 0367).
+            # Say which results were kept, so a reader can tell this from a full run (record 0370).
             OK_DESC="Passed; ${REASON:-earlier results kept}"
             [ "${#OK_DESC}" -le 139 ] || OK_DESC="${OK_DESC:0:136}..."
           fi
@@ -618,7 +618,7 @@ jobs:
           fix_docs() {
             # A green PR that main moved under (DIRTY). When every conflict is in a hand-off
             # note or an append-only brain list, MAIN's resolver (service/doc_conflicts.py,
-            # record 0368; never the PR's copy) settles it and the merge commit goes onto the
+            # record 0371; never the PR's copy) settles it and the merge commit goes onto the
             # PR branch without force, so a push by the PR's own task in between wins. The
             # gate then re-checks the new head. Anything else stays for the PR's task.
             local num="$1" sha="$2" info branch
@@ -666,7 +666,7 @@ jobs:
                   echo "PR #$num: conflicts beyond documentation (resolver exit $rc); left to its task."
                   git merge --abort >/dev/null 2>&1; exit 1
                 fi
-                git commit -q -m "$msg (documentation conflicts resolved by the gate, record 0368)" >/dev/null 2>&1 \
+                git commit -q -m "$msg (documentation conflicts resolved by the gate, record 0371)" >/dev/null 2>&1 \
                   || { echo "PR #$num: could not commit the merge."; git merge --abort >/dev/null 2>&1; exit 1; }
                 echo "PR #$num: documentation conflicts resolved."
               fi
@@ -710,7 +710,7 @@ jobs:
           regate() {
             # repository_dispatch sent with GITHUB_TOKEN does start a run (GitHub's exception for
             # workflow_dispatch and repository_dispatch). One request per PR: each lands in that
-            # PR's own queue, so the updated PRs are re-checked side by side (record 0367). The
+            # PR's own queue, so the updated PRs are re-checked side by side (record 0370). The
             # new head has no verdict, so the run checks it; a run that updates nothing sends
             # nothing, so this cannot repeat on its own.
             local num="$1"
@@ -772,7 +772,7 @@ jobs:
                   echo "::warning::Could not update PR #$NUM."
                 fi ;;
               DIRTY)
-                # Conflicts with main. Documentation-only ones are settled here (record 0368);
+                # Conflicts with main. Documentation-only ones are settled here (record 0371);
                 # the rest wait for the PR's task (the daemon's conflict pass) as before.
                 if fix_docs "$NUM" "$SHA"; then
                   wait_for_new_head "$NUM" "$SHA" && regate "$NUM"
