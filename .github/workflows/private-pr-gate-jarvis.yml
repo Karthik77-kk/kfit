@@ -115,46 +115,49 @@ jobs:
             if [ -n "$ONLY" ] && [ "$NUM" != "$ONLY" ]; then continue; fi
 
             if [ "$FORCE" != "true" ]; then
-              ST=$(gh api "repos/$PRIVATE_REPO/commits/$SHA/status" \
-                     --jq \
-                     '[.statuses[] | select(.context == env.CONTEXT)] | first | "\(.state // "none") \(.updated_at // "")"' \
-                     2>/dev/null || echo "none ")
-              STATE=${ST%% *}; UPDATED=${ST#* }
+              # Newest first: this check's latest state and when it was set, and when the
+              # latest run claimed the head (its most recent pending status).
+              ST=$(gh api "repos/$PRIVATE_REPO/commits/$SHA/statuses?per_page=100" --jq \
+                     '[.[] | select(.context == env.CONTEXT)] | "\(.[0].state // "none")|\(.[0].updated_at // "")|\([.[] | select(.state == "pending")][0].created_at // "")"' \
+                     2>/dev/null || echo "none||")
+              IFS='|' read -r STATE UPDATED CLAIMED <<< "$ST"
               UPDATED_S=$(date -u -d "${UPDATED:-@0}" +%s 2>/dev/null || echo 0)
+              CLAIMED_S=$(date -u -d "${CLAIMED:-@0}" +%s 2>/dev/null || echo 0)
               case "$STATE" in
                 success)
                   # Green is green: a request for a green head is answered already.
                   [ -n "$ONLY" ] && echo "PR #$NUM: ${SHA:0:7} is already green."
                   continue ;;
                 failure|error)
-                  # Without a PR number, every verdict stands. With one, a verdict older
-                  # than the request is a retry (a flaky failure, a cancelled run).
-                  if [ -z "$ONLY" ] || [ "$UPDATED_S" -ge "$REQ" ]; then
-                    [ -n "$ONLY" ] && echo "PR #$NUM: ${SHA:0:7} got its verdict ($STATE) after this request."
+                  # Without a PR number, every verdict stands. With one, a verdict answers the
+                  # request only when its run started after the request: a run that started
+                  # before may have read an older PR body (the brain check reads it), and a
+                  # request after a verdict is a retry (a flaky failure, a cancelled run).
+                  if [ -z "$ONLY" ] || [ "$CLAIMED_S" -ge "$REQ" ]; then
+                    [ -n "$ONLY" ] && echo "PR #$NUM: ${SHA:0:7} was checked after this request ($STATE)."
                     continue
                   fi
-                  echo "PR #$NUM: re-running ${SHA:0:7} ($STATE before this request)." ;;
+                  echo "PR #$NUM: re-running ${SHA:0:7} ($STATE from a run that started before this request)." ;;
                 pending)
+                  # Being checked: left alone, unless the check started before a request for
+                  # this PR (the same reason as above) or is older than the stale mark.
                   AGE=$(( (NOW - UPDATED_S) / 60 ))
-                  if [ "$AGE" -lt "$STALE_PENDING_MINUTES" ]; then
+                  if [ "$AGE" -lt "$STALE_PENDING_MINUTES" ] && { [ -z "$ONLY" ] || [ "$CLAIMED_S" -ge "$REQ" ]; }; then
                     [ -n "$ONLY" ] && echo "PR #$NUM: ${SHA:0:7} is being checked (${AGE}m)."
                     continue
                   fi
-                  echo "PR #$NUM: pending for ${AGE}m, re-running." ;;
+                  echo "PR #$NUM: re-running ${SHA:0:7} (pending for ${AGE}m)." ;;
               esac
             fi
             SELECTED=$(echo "$SELECTED" | jq -c --argjson n "$NUM" --arg s "$SHA" --arg b "$BASE" \
               '. + [{pr:$n, sha:$s, base:$b}]')
-          done
-
-          # Claim the selected heads at once: a run in another PR's queue (or the "all"
-          # queue) that looks a moment later sees "being checked" and leaves them.
-          for sha in $(echo "$SELECTED" | jq -r '.[].sha'); do
-            gh api -X POST "repos/$PRIVATE_REPO/statuses/$sha" \
+            # Claim the head at once: a run in another PR's queue (or the "all" queue) that
+            # looks a moment later sees "being checked" and leaves it.
+            gh api -X POST "repos/$PRIVATE_REPO/statuses/$SHA" \
               -f state=pending -f context="$CONTEXT" \
               -f description="Queued on the public kfit runner" \
               -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null \
-              || echo "::warning::Could not mark ${sha:0:7} as queued."
+              || echo "::warning::Could not mark ${SHA:0:7} as queued."
           done
 
           COUNT=$(echo "$SELECTED" | jq 'length')
@@ -666,6 +669,19 @@ jobs:
                 git commit -q -m "$msg (documentation conflicts resolved by the gate, record 0368)" >/dev/null 2>&1 \
                   || { echo "PR #$num: could not commit the merge."; git merge --abort >/dev/null 2>&1; exit 1; }
                 echo "PR #$num: documentation conflicts resolved."
+              fi
+              # The merged brain must still hold (an index over its budget, a record id taken
+              # twice), judged by MAIN's brain_check.py, never the PR's. A bad one stays DIRTY
+              # for the daemon, whose own brain check hands it to the agent.
+              if [ -d docs/brain ] && git cat-file -e "$main_sha:service/brain_check.py" 2>/dev/null; then
+                mkdir -p "$RUNNER_TEMP/main-brain"
+                git show "$main_sha:service/brain_check.py" > "$RUNNER_TEMP/main-brain/brain_check.py" 2>/dev/null \
+                  || { echo "PR #$num: could not read main's brain check."; exit 1; }
+                if ! env -u GH_TOKEN -u KFIT_TOKEN python3 -I -c \
+                     'import sys; sys.path.insert(0, sys.argv[1]); import brain_check; sys.exit(1 if brain_check.validate_brain(sys.argv[2]) else 0)' \
+                     "$RUNNER_TEMP/main-brain" "$CLONE/docs/brain" >/dev/null 2>&1; then
+                  echo "PR #$num: the merged brain fails its check; left to its task."; exit 1
+                fi
               fi
               # Push only a merge of exactly this head and main; anything else is a bug here.
               if [ "$(git rev-parse HEAD^1 2>/dev/null)" != "$sha" ] || [ "$(git rev-parse HEAD^2 2>/dev/null)" != "$main_sha" ]; then
