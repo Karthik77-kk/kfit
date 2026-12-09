@@ -5,11 +5,20 @@ name: Private PR Quality Gate (JARVIS)
 # JARVIS repo needs zero Actions minutes:
 #
 #   1. discover  – ask JARVIS which open PR heads have no verdict yet
-#   2. verify    – run the full quality gate on each and report the commit
-#                  status "Verify (analyze + test)" back to the private PR
+#   2. verify    – run the quality gate on each and report the commit status
+#                  "Verify (analyze + test)" back to the private PR. A head
+#                  that only took in main re-runs Python/rules/guards, but
+#                  skips Flutter and the native self-test when its
+#                  apps/mobile/ tree matches one they passed on (main's
+#                  service/scripts/gate_plan.py, JARVIS record 0370)
 #   3. merge     – squash-merge green PRs, update PRs that are behind main
-#                  (strict protection) and re-gate them at once, then send
+#                  (strict protection), fix green PRs whose only conflicts
+#                  are documentation (main's service/doc_conflicts.py,
+#                  record 0371), re-gate updated PRs at once, then send
 #                  jarvis-release to build_jarvis_apk.yml
+#
+# Several PRs are checked at once: each PR has its own concurrency group, and
+# only the merge job shares one, so merges never race.
 #
 # Same polling design as private-pr-gate.yml (kfit-app): a cron poll needs no
 # private-repo minutes, so it keeps working even if the private quota is gone.
@@ -36,13 +45,20 @@ on:
       pr:
         description: "PR number to gate (blank = every open PR that needs it)"
         required: false
+      force:
+        description: "Re-run even if this PR's head is green or being checked"
+        type: boolean
+        default: false
   repository_dispatch:
     types: [private-pr-quality-jarvis, jarvis-pr-gate]
 
 concurrency:
-  # Not cancel-in-progress: runs pick up different PRs, and cancelling one would
-  # leave its PR waiting a full cycle.
-  group: private-pr-gate-jarvis
+  # One queue per PR (record 0370), so different PRs are checked at the same time;
+  # runs without a PR number share the "all" queue. GitHub keeps one waiting run
+  # per queue, and a newer request for the same PR replaces it: harmless, the
+  # newer run checks the same head. Not cancel-in-progress: a running check is
+  # never thrown away.
+  group: private-pr-gate-jarvis-${{ github.event.client_payload.pr || github.event.inputs.pr || 'all' }}
   cancel-in-progress: false
 
 # Least privilege: only the merge job (which never runs PR code) may start workflows.
@@ -62,6 +78,9 @@ jobs:
     name: Find JARVIS PRs needing a gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read  # this run's own creation time (when the request was made)
     outputs:
       matrix: ${{ steps.find.outputs.matrix }}
       any: ${{ steps.find.outputs.any }}
@@ -70,7 +89,9 @@ jobs:
         id: find
         env:
           GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+          KFIT_TOKEN: ${{ github.token }}
           ONLY: ${{ github.event.inputs.pr || github.event.client_payload.pr || '' }}
+          FORCE: ${{ github.event.inputs.force || github.event.client_payload.force || '' }}
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
@@ -81,6 +102,11 @@ jobs:
           PRS=$(gh pr list --repo "$PRIVATE_REPO" --state open --base main \
                   --json number,headRefOid,baseRefOid,isDraft --limit 50)
           NOW=$(date -u +%s)
+          # When this run was requested (it may have waited in its queue since). A check that
+          # started after that already answers a request for one PR (record 0370).
+          REQUESTED_AT=$(GH_TOKEN="$KFIT_TOKEN" gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+                           --jq .created_at 2>/dev/null || true)
+          REQ=$(date -u -d "${REQUESTED_AT:-now}" +%s 2>/dev/null || echo "$NOW")
           SELECTED='[]'
           for row in $(echo "$PRS" | jq -r '.[] | @base64'); do
             pr() { echo "$row" | base64 -d | jq -r "$1"; }
@@ -88,23 +114,50 @@ jobs:
             [ "$(pr .isDraft)" = "true" ] && continue
             if [ -n "$ONLY" ] && [ "$NUM" != "$ONLY" ]; then continue; fi
 
-            # Skip heads that already carry a verdict (an explicit PR number forces a re-run).
-            if [ -z "$ONLY" ]; then
-              ST=$(gh api "repos/$PRIVATE_REPO/commits/$SHA/status" \
-                     --jq \
-                     '[.statuses[] | select(.context == env.CONTEXT)] | first | "\(.state // "none") \(.updated_at // "")"' \
-                     2>/dev/null || echo "none ")
-              STATE=${ST%% *}; UPDATED=${ST#* }
+            if [ "$FORCE" != "true" ]; then
+              # Newest first: this check's latest state and when it was set, and when the
+              # latest run claimed the head (its most recent pending status).
+              ST=$(gh api "repos/$PRIVATE_REPO/commits/$SHA/statuses?per_page=100" --jq \
+                     '[.[] | select(.context == env.CONTEXT)] | "\(.[0].state // "none")|\(.[0].updated_at // "")|\([.[] | select(.state == "pending")][0].created_at // "")"' \
+                     2>/dev/null || echo "none||")
+              IFS='|' read -r STATE UPDATED CLAIMED <<< "$ST"
+              UPDATED_S=$(date -u -d "${UPDATED:-@0}" +%s 2>/dev/null || echo 0)
+              CLAIMED_S=$(date -u -d "${CLAIMED:-@0}" +%s 2>/dev/null || echo 0)
               case "$STATE" in
-                success|failure|error) continue ;;
+                success)
+                  # Green is green: a request for a green head is answered already.
+                  [ -n "$ONLY" ] && echo "PR #$NUM: ${SHA:0:7} is already green."
+                  continue ;;
+                failure|error)
+                  # Without a PR number, every verdict stands. With one, a verdict answers the
+                  # request only when its run started after the request: a run that started
+                  # before may have read an older PR body (the brain check reads it), and a
+                  # request after a verdict is a retry (a flaky failure, a cancelled run).
+                  if [ -z "$ONLY" ] || [ "$CLAIMED_S" -ge "$REQ" ]; then
+                    [ -n "$ONLY" ] && echo "PR #$NUM: ${SHA:0:7} was checked after this request ($STATE)."
+                    continue
+                  fi
+                  echo "PR #$NUM: re-running ${SHA:0:7} ($STATE from a run that started before this request)." ;;
                 pending)
-                  AGE=$(( (NOW - $(date -u -d "$UPDATED" +%s 2>/dev/null || echo "$NOW")) / 60 ))
-                  if [ "$AGE" -lt "$STALE_PENDING_MINUTES" ]; then continue; fi
-                  echo "PR #$NUM: pending for ${AGE}m, re-running." ;;
+                  # Being checked: left alone, unless the check started before a request for
+                  # this PR (the same reason as above) or is older than the stale mark.
+                  AGE=$(( (NOW - UPDATED_S) / 60 ))
+                  if [ "$AGE" -lt "$STALE_PENDING_MINUTES" ] && { [ -z "$ONLY" ] || [ "$CLAIMED_S" -ge "$REQ" ]; }; then
+                    [ -n "$ONLY" ] && echo "PR #$NUM: ${SHA:0:7} is being checked (${AGE}m)."
+                    continue
+                  fi
+                  echo "PR #$NUM: re-running ${SHA:0:7} (pending for ${AGE}m)." ;;
               esac
             fi
             SELECTED=$(echo "$SELECTED" | jq -c --argjson n "$NUM" --arg s "$SHA" --arg b "$BASE" \
               '. + [{pr:$n, sha:$s, base:$b}]')
+            # Claim the head at once: a run in another PR's queue (or the "all" queue) that
+            # looks a moment later sees "being checked" and leaves it.
+            gh api -X POST "repos/$PRIVATE_REPO/statuses/$SHA" \
+              -f state=pending -f context="$CONTEXT" \
+              -f description="Queued on the public kfit runner" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" >/dev/null \
+              || echo "::warning::Could not mark ${SHA:0:7} as queued."
           done
 
           COUNT=$(echo "$SELECTED" | jq 'length')
@@ -120,7 +173,9 @@ jobs:
     timeout-minutes: 55
     strategy:
       fail-fast: false
-      max-parallel: 2
+      # Each job is its own VM; four at once keeps a 'run everything' poll from queueing a
+      # claimed head past the 45-minute stale mark (record 0370).
+      max-parallel: 4
       matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
     steps:
       - name: Mark the PR as running
@@ -142,6 +197,75 @@ jobs:
           fetch-depth: 0
           # The PR's own code runs below; it must not find a token in .git/config.
           persist-credentials: false
+
+      # Record 0367: a head that only took in main (update-branch, a rebase, the merge
+      # job's documentation fix) keeps the Flutter / native self-test results of a tree
+      # they passed on when its apps/mobile/ is identical to it. The planner is MAIN's
+      # copy, run in isolated mode without the token: a PR cannot plan its own way
+      # around the gate. Any doubt means a full check.
+      - name: Plan the check
+        id: plan
+        working-directory: jarvis
+        env:
+          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+          HEAD_SHA: ${{ matrix.sha }}
+          PR_NUMBER: ${{ matrix.pr }}
+        run: |
+          set -uo pipefail
+          full() {
+            printf 'mode=full\nrun_flutter=true\nrun_native=true\nreason=%s\n' "$1" >> "$GITHUB_OUTPUT"
+            echo "Full check: $1"
+          }
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          gitauth() { git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" "$@"; }
+          if ! gitauth fetch -q origin +refs/heads/main:refs/remotes/origin/main; then
+            full "main could not be fetched"; exit 0
+          fi
+          if ! git show origin/main:service/scripts/gate_plan.py > "$RUNNER_TEMP/gate_plan.py" 2>/dev/null; then
+            full "main has no gate_plan.py yet"; exit 0
+          fi
+          verdict() {
+            gh api "repos/$PRIVATE_REPO/commits/$1/status" \
+              --jq '[.statuses[] | select(.context == env.CONTEXT)] | first | .state // "none"' 2>/dev/null || echo none
+          }
+          # Earlier commits of this PR that may carry a green verdict: the head's first
+          # parents, and the commit before the force-push that made this head (a rebase
+          # keeps no parent link to it).
+          CANDIDATES=$(git rev-list --first-parent --skip=1 --max-count=5 "$HEAD_SHA" 2>/dev/null || true)
+          BEFORE=$(gh api graphql -F pr="$PR_NUMBER" -f owner="${PRIVATE_REPO%/*}" -f name="${PRIVATE_REPO#*/}" -f query='
+            query($owner: String!, $name: String!, $pr: Int!) {
+              repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
+                timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT], last: 1) { nodes {
+                  ... on HeadRefForcePushedEvent { beforeCommit { oid } afterCommit { oid } } } } } } }' \
+            --jq '.data.repository.pullRequest.timelineItems.nodes[0] // {} | select(.afterCommit.oid == env.HEAD_SHA) | .beforeCommit.oid // empty' \
+            2>/dev/null || true)
+          GREENS=()
+          for c in $BEFORE $CANDIDATES; do
+            [ "$(verdict "$c")" = "success" ] || continue
+            git cat-file -e "$c^{commit}" 2>/dev/null || gitauth fetch -q origin "$c" 2>/dev/null || continue
+            GREENS+=(--green "$c")
+          done
+          if ! env -u GH_TOKEN python3 -I "$RUNNER_TEMP/gate_plan.py" --repo-dir . --head "$HEAD_SHA" \
+                 --main-ref origin/main "${GREENS[@]}" > "$RUNNER_TEMP/plan.txt"; then
+            full "the planner failed"; exit 0
+          fi
+          cat "$RUNNER_TEMP/plan.txt" | tee -a "$GITHUB_OUTPUT"
+
+      # Native code, assets or the voice path changed: run the real app on an Android emulator and ask
+      # its native side to load and run the wake-word models (item 14; three releases shipped with the
+      # model failing to load on the phone while every unit test passed).
+      - name: Did native or voice code change?
+        id: native
+        working-directory: jarvis
+        run: |
+          if git diff --name-only "${{ matrix.base }}...${{ matrix.sha }}" -- \
+               apps/mobile/android apps/mobile/assets/wakeword apps/mobile/integration_test apps/mobile/pubspec.yaml \
+               apps/mobile/lib/services/wake_word_service.dart apps/mobile/lib/services/live_audio.dart \
+               apps/mobile/lib/services/gemini_live_service.dart | grep -q .; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Prepare quiet check runner
         run: |
@@ -320,6 +444,8 @@ jobs:
           exit $rc
 
       - name: Setup Flutter
+        # The plan only ever skips on an explicit 'false': a plan that wrote nothing runs everything.
+        if: steps.plan.outputs.run_flutter != 'false' || (steps.native.outputs.changed == 'true' && steps.plan.outputs.run_native != 'false')
         uses: subosito/flutter-action@v2
         with:
           # Pinned: floating 'stable' moved to Flutter 3.50, whose Gradle plugin needs AGP 9
@@ -331,6 +457,7 @@ jobs:
           cache: true
 
       - name: Flutter app
+        if: steps.plan.outputs.run_flutter != 'false'
         working-directory: jarvis/apps/mobile
         run: |
           . "$RUNNER_TEMP/gate/check.sh"
@@ -347,38 +474,22 @@ jobs:
           fi
           exit $rc
 
-      # Native code, assets or the voice path changed: run the real app on an Android emulator and ask
-      # its native side to load and run the wake-word models (item 14; three releases shipped with the
-      # model failing to load on the phone while every unit test passed).
-      - name: Did native or voice code change?
-        id: native
-        working-directory: jarvis
-        run: |
-          if git diff --name-only "${{ matrix.base }}...${{ matrix.sha }}" -- \
-               apps/mobile/android apps/mobile/assets/wakeword apps/mobile/integration_test apps/mobile/pubspec.yaml \
-               apps/mobile/lib/services/wake_word_service.dart apps/mobile/lib/services/live_audio.dart \
-               apps/mobile/lib/services/gemini_live_service.dart | grep -q .; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Setup Java 17 (Android build)
-        if: steps.native.outputs.changed == 'true'
+        if: steps.native.outputs.changed == 'true' && steps.plan.outputs.run_native != 'false'
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
       - name: Enable KVM
-        if: steps.native.outputs.changed == 'true'
+        if: steps.native.outputs.changed == 'true' && steps.plan.outputs.run_native != 'false'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
       - name: Native self-test on an Android emulator
-        if: steps.native.outputs.changed == 'true'
+        if: steps.native.outputs.changed == 'true' && steps.plan.outputs.run_native != 'false'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
@@ -430,9 +541,17 @@ jobs:
           GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
           RESULT: ${{ job.status }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          MODE: ${{ steps.plan.outputs.mode }}
+          REASON: ${{ steps.plan.outputs.reason }}
         run: |
+          OK_DESC="Passed on the public kfit runner"
+          if [ "$MODE" = "recheck" ]; then
+            # Say which results were kept, so a reader can tell this from a full run (record 0370).
+            OK_DESC="Passed; ${REASON:-earlier results kept}"
+            [ "${#OK_DESC}" -le 139 ] || OK_DESC="${OK_DESC:0:136}..."
+          fi
           case "$RESULT" in
-            success)   STATE=success; DESC="Passed on the public kfit runner" ;;
+            success)   STATE=success; DESC="$OK_DESC" ;;
             cancelled) STATE=error;   DESC="Cancelled" ;;
             *)         STATE=failure; DESC="Failed — details in a comment on this PR" ;;
           esac
@@ -462,9 +581,15 @@ jobs:
     # Runs after verify, and also on polls where nothing needed gating.
     if: always() && needs.discover.result == 'success'
     runs-on: ubuntu-latest
+    # Checks run in parallel (one queue per PR), merges never do: one merge job at a time
+    # across every run, so two runs cannot both merge or both update the same PR. A newer
+    # waiting merge job replaces an older waiting one; each scans every PR, so none is lost.
+    concurrency:
+      group: private-pr-gate-jarvis-merge
+      cancel-in-progress: false
     permissions:
-      contents: write  # POST /dispatches (jarvis-release) to this repo after a merge
-    timeout-minutes: 10
+      contents: write  # POST /dispatches (jarvis-release, re-gates) to this repo
+    timeout-minutes: 15
     steps:
       - name: Merge, update behind branches, start the release build
         env:
@@ -473,7 +598,99 @@ jobs:
         run: |
           set -uo pipefail
           MERGED=0
-          UPDATED=0
+          CLONE="$RUNNER_TEMP/jarvis-merge"
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          clone_once() {
+            # One partial clone (commits and trees; file contents on demand) for every PR of
+            # this job. Public log: git and the resolver write nothing here, so no private
+            # paths or branch names reach it.
+            [ -d "$CLONE/.git" ] && return 0
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $AUTH" \
+              clone -q --filter=blob:none --no-checkout --single-branch --branch main \
+              "https://github.com/$PRIVATE_REPO.git" "$CLONE" >/dev/null 2>&1 || { rm -rf "$CLONE"; return 1; }
+            git -C "$CLONE" config http.https://github.com/.extraheader "AUTHORIZATION: basic $AUTH"
+            git -C "$CLONE" config user.name "github-actions[bot]"
+            git -C "$CLONE" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            # The built-in text merge for every path: a PR's .gitattributes cannot pick
+            # "union" or "ours" for itself (info/attributes wins over the tree's).
+            printf '* merge\n' > "$CLONE/.git/info/attributes"
+          }
+          fix_docs() {
+            # A green PR that main moved under (DIRTY). When every conflict is in a hand-off
+            # note or an append-only brain list, MAIN's resolver (service/doc_conflicts.py,
+            # record 0371; never the PR's copy) settles it and the merge commit goes onto the
+            # PR branch without force, so a push by the PR's own task in between wins. The
+            # gate then re-checks the new head. Anything else stays for the PR's task.
+            local num="$1" sha="$2" info branch
+            info=$(gh pr view "$num" --repo "$PRIVATE_REPO" --json headRefName,isCrossRepository 2>/dev/null) || return 1
+            if [ "$(echo "$info" | jq -r .isCrossRepository)" != "false" ]; then
+              echo "PR #$num comes from a fork; its conflicts stay with its author."; return 1
+            fi
+            branch=$(echo "$info" | jq -r .headRefName)
+            clone_once || { echo "PR #$num: could not clone the repo."; return 1; }
+            # A subshell for the cd. Every step checks its own result: fix_docs runs inside
+            # `if`, where bash ignores set -e.
+            (
+              cd "$CLONE" || exit 1
+              git merge --abort >/dev/null 2>&1
+              # main as it is now: an earlier merge in this loop may have moved it.
+              git fetch -q origin +refs/heads/main:refs/remotes/origin/main "$sha" >/dev/null 2>&1 \
+                || { echo "PR #$num: could not fetch."; exit 1; }
+              main_sha=$(git rev-parse --verify -q origin/main) || exit 1
+              if git merge-base --is-ancestor "$main_sha" "$sha" 2>/dev/null; then
+                echo "PR #$num already contains main; GitHub's state is stale."; exit 1
+              fi
+              # Which files conflict, without a checkout: only files both sides changed are
+              # downloaded, so a PR with code conflicts costs seconds, every run.
+              out=$(git merge-tree --write-tree --name-only --no-messages "$main_sha" "$sha" 2>/dev/null)
+              mt=$?
+              if [ "$mt" -gt 1 ]; then echo "PR #$num: could not test the merge."; exit 1; fi
+              if [ "$mt" -eq 1 ]; then
+                # A quick filter only; the resolver below decides. Same paths as its rules.
+                beyond=$(printf '%s\n' "$out" | tail -n +2 | grep -v '^$' \
+                  | grep -vE '^(\.jarvis/(summary|plan)\.md|docs/brain/[^/]+\.md|docs/brain/modules/[^/]+\.md)$')
+                if [ -n "$beyond" ]; then echo "PR #$num: conflicts beyond documentation; left to its task."; exit 1; fi
+              fi
+              git reset -q --hard >/dev/null 2>&1
+              git checkout -q -f --detach "$sha" >/dev/null 2>&1 || { echo "PR #$num: could not check out."; exit 1; }
+              git clean -qfdx >/dev/null 2>&1
+              msg="Merge main into $branch"
+              if ! git merge -q --no-ff --no-edit -m "$msg" "$main_sha" >/dev/null 2>&1; then
+                if ! git show "$main_sha:service/doc_conflicts.py" > "$RUNNER_TEMP/doc_conflicts.py" 2>/dev/null; then
+                  echo "PR #$num: main has no doc_conflicts.py yet."; git merge --abort >/dev/null 2>&1; exit 1
+                fi
+                env -u GH_TOKEN -u KFIT_TOKEN python3 -I "$RUNNER_TEMP/doc_conflicts.py" --repo-dir "$CLONE" \
+                  > "$RUNNER_TEMP/doc_conflicts-$num.txt" 2>&1
+                rc=$?
+                if [ "$rc" -ne 0 ]; then
+                  echo "PR #$num: conflicts beyond documentation (resolver exit $rc); left to its task."
+                  git merge --abort >/dev/null 2>&1; exit 1
+                fi
+                git commit -q -m "$msg (documentation conflicts resolved by the gate, record 0371)" >/dev/null 2>&1 \
+                  || { echo "PR #$num: could not commit the merge."; git merge --abort >/dev/null 2>&1; exit 1; }
+                echo "PR #$num: documentation conflicts resolved."
+              fi
+              # The merged brain must still hold (an index over its budget, a record id taken
+              # twice), judged by MAIN's brain_check.py, never the PR's. A bad one stays DIRTY
+              # for the daemon, whose own brain check hands it to the agent.
+              if [ -d docs/brain ] && git cat-file -e "$main_sha:service/brain_check.py" 2>/dev/null; then
+                mkdir -p "$RUNNER_TEMP/main-brain"
+                git show "$main_sha:service/brain_check.py" > "$RUNNER_TEMP/main-brain/brain_check.py" 2>/dev/null \
+                  || { echo "PR #$num: could not read main's brain check."; exit 1; }
+                if ! env -u GH_TOKEN -u KFIT_TOKEN python3 -I -c \
+                     'import sys; sys.path.insert(0, sys.argv[1]); import brain_check; sys.exit(1 if brain_check.validate_brain(sys.argv[2]) else 0)' \
+                     "$RUNNER_TEMP/main-brain" "$CLONE/docs/brain" >/dev/null 2>&1; then
+                  echo "PR #$num: the merged brain fails its check; left to its task."; exit 1
+                fi
+              fi
+              # Push only a merge of exactly this head and main; anything else is a bug here.
+              if [ "$(git rev-parse HEAD^1 2>/dev/null)" != "$sha" ] || [ "$(git rev-parse HEAD^2 2>/dev/null)" != "$main_sha" ]; then
+                echo "PR #$num: unexpected merge result; nothing pushed."; exit 1
+              fi
+              git push -q origin "HEAD:refs/heads/$branch" >/dev/null 2>&1 \
+                || { echo "PR #$num: push refused (its branch moved); left to its task."; exit 1; }
+            )
+          }
           wait_for_new_head() {
             # update-branch only queues the merge (HTTP 202). Re-gating before the new head
             # exists would see the old, already-green head, find nothing to do, update again and
@@ -492,13 +709,15 @@ jobs:
           }
           regate() {
             # repository_dispatch sent with GITHUB_TOKEN does start a run (GitHub's exception for
-            # workflow_dispatch and repository_dispatch). No PR number: the run gates every PR
-            # without a verdict, so it never makes a queued poll skip another PR. A run that
-            # updates nothing sends nothing, so this cannot repeat on its own.
-            jq -n '{event_type: "jarvis-pr-gate", client_payload: {source: "gate-after-update"}}' \
-              | GH_TOKEN="$KFIT_TOKEN" gh api -X POST "repos/$GITHUB_REPOSITORY/dispatches" --input - \
-              && echo "Re-gate requested for the updated PR(s)." \
-              || echo "::warning::Could not request the re-gate; the next poll will run it."
+            # workflow_dispatch and repository_dispatch). One request per PR: each lands in that
+            # PR's own queue, so the updated PRs are re-checked side by side (record 0370). The
+            # new head has no verdict, so the run checks it; a run that updates nothing sends
+            # nothing, so this cannot repeat on its own.
+            local num="$1"
+            jq -n --argjson pr "$num" '{event_type: "jarvis-pr-gate", client_payload: {pr: $pr, source: "gate-after-update"}}' \
+              | GH_TOKEN="$KFIT_TOKEN" gh api -X POST "repos/$GITHUB_REPOSITORY/dispatches" --input - >/dev/null \
+              && echo "Re-gate requested for PR #$num." \
+              || echo "::warning::Could not request the re-gate of PR #$num; the next poll will run it."
           }
           release() {
             # Same event JARVIS's old auto-merge.yml sent; build_jarvis_apk.yml puts the
@@ -548,9 +767,17 @@ jobs:
                 # 10-minute poll (JARVIS #189 waited for it after #188 merged, 2026-11-16).
                 if gh pr update-branch "$NUM" --repo "$PRIVATE_REPO"; then
                   echo "PR #$NUM was behind main; branch updated."
-                  wait_for_new_head "$NUM" "$SHA" && UPDATED=$((UPDATED + 1))
+                  wait_for_new_head "$NUM" "$SHA" && regate "$NUM"
                 else
                   echo "::warning::Could not update PR #$NUM."
+                fi ;;
+              DIRTY)
+                # Conflicts with main. Documentation-only ones are settled here (record 0371);
+                # the rest wait for the PR's task (the daemon's conflict pass) as before.
+                if fix_docs "$NUM" "$SHA"; then
+                  wait_for_new_head "$NUM" "$SHA" && regate "$NUM"
+                else
+                  echo "PR #$NUM conflicts with main; left to its task."
                 fi ;;
               *)
                 echo "PR #$NUM not mergeable yet (state $MSS)." ;;
@@ -558,6 +785,3 @@ jobs:
           done
 
           echo "Merged $MERGED PR(s)."
-          if [ "$UPDATED" -gt 0 ]; then
-            regate
-          fi
