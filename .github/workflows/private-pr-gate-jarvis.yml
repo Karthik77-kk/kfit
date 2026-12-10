@@ -349,6 +349,9 @@ jobs:
 
       - name: Guards (secrets, keystore, reality)
         working-directory: jarvis
+        env:
+          BASE_SHA: ${{ matrix.base }}
+          HEAD_SHA: ${{ matrix.sha }}
         run: |
           . "$RUNNER_TEMP/gate/check.sh"
           PATTERN='hf_[A-Za-z0-9]{30}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
@@ -384,10 +387,26 @@ jobs:
             [ -z "$hits" ] && return 0
             echo "Fake production simulation strings in:"; echo "$hits"; return 1
           }
+          handoff_guard() {
+            # .jarvis/ holds a task's local hand-off notes (summary.md, plan.md): gitignored and
+            # never committed; the write-up goes in the PR body (record 0371). A commit built
+            # through the GitHub API ignores .gitignore: #504 added .jarvis/summary.md back to
+            # main that way, and then every PR that edits the note conflicts with every other.
+            # Only a note this PR ADDS fails. An older PR that edits the copy it inherited is
+            # cleaned up when main is merged into it (the doc-conflict fix drops ignored notes).
+            local hits
+            hits=$(git diff --name-only --diff-filter=A "$BASE_SHA...$HEAD_SHA" -- .jarvis/ || true)
+            [ -z "$hits" ] && return 0
+            echo "This PR adds hand-off notes, which stay out of git (record 0371):"; echo "$hits"
+            echo "Remove them from the branch (git rm --cached <file>), or leave .jarvis/ out of an API commit."
+            echo "The write-up belongs in the PR description; the daemon also keeps docs/summaries/<task id>.md."
+            return 1
+          }
           rc=0
           check "Secret scan" secret_scan || rc=1
           check "Keystore guard" keystore_guard || rc=1
           check "Reality gate" reality_gate || rc=1
+          check "Hand-off notes stay out of git" handoff_guard || rc=1
           exit $rc
 
       - name: Setup Python 3.12
