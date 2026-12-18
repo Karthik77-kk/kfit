@@ -170,6 +170,11 @@ jobs:
           else
             echo "android=false" >> "$GITHUB_OUTPUT"
           fi
+          if echo "$FILES" | grep -qE '^tools/telemetry/'; then
+            echo "telemetry=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "telemetry=false" >> "$GITHUB_OUTPUT"
+          fi
           echo "Changed files: $(echo "$FILES" | wc -l)"
 
       # Phase 3B: the PR's stamped Brain-Impact declaration is re-validated
@@ -292,6 +297,21 @@ jobs:
             exit 1
           fi
           echo "✅ No AI attribution in this PR's commits"
+
+      # The daily triage's own scripts (tools/telemetry/: diagnosis, AI fix,
+      # CI repair). Until this step their tests ran only inside the triage
+      # itself, the morning after a change had merged, so a broken triage
+      # change merged green. Fast and Flutter-free, so it runs before the
+      # toolchain setup (Rule 24). The tests are offline: no secret is in env.
+      - name: Set up Node.js
+        if: steps.changed.outputs.telemetry == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: 20
+
+      - name: Test the triage scripts
+        if: steps.changed.outputs.telemetry == 'true'
+        run: node --test tools/telemetry/telemetry.test.js
 
       - name: Set up Java
         if: steps.changed.outputs.code == 'true' || steps.changed.outputs.android == 'true'
@@ -513,7 +533,7 @@ jobs:
 
       - name: Docs-only PR
         if: steps.changed.outputs.code == 'false'
-        run: echo "No Dart/pubspec changes — analyze/test skipped; guards still ran."
+        run: echo "No Dart/pubspec changes — analyze/test skipped; guards (and the triage tests, if tools/telemetry changed) still ran."
 
       # always(), so a failed or cancelled run still reports. Without this a
       # crash leaves the PR stuck on "pending" forever with nothing coming.
