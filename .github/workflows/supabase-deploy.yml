@@ -133,6 +133,23 @@ jobs:
         with:
           version: latest
 
+      # Before the deploy, so a function never runs without the key it needs.
+      # Set on every deploy rather than once by hand: the secret here is the one
+      # copy to change when the key is replaced (then run this with force).
+      - name: Give the functions their secrets
+        if: steps.changed.outputs.run == 'true'
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
+          FCM_SERVICE_ACCOUNT_B64: ${{ secrets.FCM_SERVICE_ACCOUNT_B64 }}
+        run: |
+          if [ -z "$FCM_SERVICE_ACCOUNT_B64" ]; then
+            echo "::error::Missing repository secret: FCM_SERVICE_ACCOUNT_B64"
+            exit 1
+          fi
+          supabase secrets set "FCM_SERVICE_ACCOUNT_B64=$FCM_SERVICE_ACCOUNT_B64" \
+            --project-ref "$PROJECT_REF" --yes
+
       - name: Deploy every function
         if: steps.changed.outputs.run == 'true'
         env:
