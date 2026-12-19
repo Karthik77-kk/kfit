@@ -3,7 +3,7 @@ import Layout from '../layouts/Layout.astro';
 import Nav from '../components/Nav.astro';
 import Footer from '../components/Footer.astro';
 
-const LAST_UPDATED = 'November 7, 2026';
+const LAST_UPDATED = 'December 20, 2026';
 ---
 
 <Layout
@@ -50,7 +50,7 @@ const LAST_UPDATED = 'November 7, 2026';
           </p>
           <ul>
             <li>When you scan a meal or ask the coach, your image or prompt is transmitted directly to Google's API endpoints.</li>
-            <li>Your API key is stored securely in your phone's hardware-backed keystore (Android Keystore).</li>
+            <li>Your API key is stored encrypted on your phone, using the Android Keystore. If you are signed in, it is also saved to your KFit account in our cloud database, so your other devices can use it. Signing out removes it from that phone.</li>
             <li>Depending on your Gemini API tier (free vs. paid), Google's API terms of service govern how prompts are processed. KFit servers never intercept or store your meal photos.</li>
           </ul>
 
@@ -69,6 +69,17 @@ const LAST_UPDATED = 'November 7, 2026';
             <li><strong>We never collect or transmit your logged meals, body statistics, journal notes, or photos in telemetry.</strong></li>
             <li>All telemetry events are automatically purged after <strong>30 days</strong>.</li>
             <li>You can disable diagnostics at any time in <em>Settings &rarr; Your data &rarr; Share diagnostics</em>, which immediately deletes any locally queued telemetry.</li>
+          </ul>
+
+          <h3>E. Notifications (Opt-In)</h3>
+          <p>
+            Reminders about water, food and workouts, and notices that your feedback has a reply, are sent only if you are signed in and turn notifications on:
+          </p>
+          <ul>
+            <li>Our server decides when to send a reminder, using the water, meals and workouts synced to your account.</li>
+            <li>The text of the notification, for example how much water you have logged today, reaches your phone through <strong>Google's Firebase Cloud Messaging</strong>. The text of a reply to your feedback is not included.</li>
+            <li>To reach your phone we store an address that Firebase gives it, its time zone, and your app version. Turning notifications off or signing out deletes them.</li>
+            <li>You can turn each kind off in <em>Settings &rarr; Notifications</em>.</li>
           </ul>
         </section>
 
@@ -123,6 +134,11 @@ const LAST_UPDATED = 'November 7, 2026';
                 <tr>
                   <td><strong>Google Gemini</strong></td>
                   <td>Natural language parsing &amp; meal photo scans (via user API key)</td>
+                  <td>Google Global Cloud</td>
+                </tr>
+                <tr>
+                  <td><strong>Google Firebase</strong></td>
+                  <td>Delivering notifications, if you turn them on</td>
                   <td>Google Global Cloud</td>
                 </tr>
                 <tr>
