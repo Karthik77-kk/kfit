@@ -32,15 +32,17 @@ const { kfit, web } = releases;
       <span class="btn-text">Download KFit for Android</span>
     </a>
     <a href={web.url} target="_blank" rel="noopener noreferrer" class="btn btn-ghost hero-btn-web">
-      <span>Open KFit Web</span>
+      <span>On iPhone or desktop? Open KFit Web</span>
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
         <path d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6M10 14L21 3"/>
       </svg>
     </a>
   </div>
 
+  <p class="hero-release-line">Free direct APK &middot; <span data-kfit-version>{kfit.version}</span> &middot; <span data-kfit-size>{kfit.sizeFormatted}</span> &middot; {kfit.supportedAndroid} &middot; not on Play Store</p>
+
   <div class="hero-trust-bar">
-    <span>No subscription</span>
+    <span>Free core, no subscription</span>
     <span class="trust-sep">&bull;</span>
     <span>Works offline</span>
     <span class="trust-sep">&bull;</span>

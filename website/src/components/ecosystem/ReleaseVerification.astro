@@ -9,7 +9,7 @@ const { kfit, jarvis } = releases;
     <span class="section-label">Transparency</span>
     <h2 class="section-title">Cryptographic release verification.</h2>
     <p class="section-subtitle">
-      Verify the integrity of every published APK. Independent cryptographic checksums guarantee that your download is untampered.
+      Verify the integrity of every published APK. The SHA-256 below always matches the APK this page downloads — version, size, date and checksum update together from the same GitHub release, so you can confirm the file matches the published release.
     </p>
   </div>
 
@@ -22,20 +22,20 @@ const { kfit, jarvis } = releases;
       <div class="verify-header">
         <div>
           <span class="v-product-name">{kfit.name}</span>
-          <span class="v-version font-mono">{kfit.version}</span>
+          <span class="v-version font-mono" data-kfit-version>{kfit.version}</span>
         </div>
         <a href={kfit.apkUrl} class="btn btn-primary btn-sm v-dl-btn" data-kfit-dl title="Direct APK download">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
             <path d="M12 16l-5-5 1.4-1.4 2.6 2.6V4h2v8.2l2.6-2.6L17 11l-5 5zm-7 4v-2h14v2H5z"/>
           </svg>
-          <span>Download ({kfit.sizeFormatted})</span>
+          <span>Download (<span data-kfit-size>{kfit.sizeFormatted}</span>)</span>
         </a>
       </div>
 
       <div class="verify-rows">
         <div class="v-row">
           <span class="vr-label">File Size</span>
-          <span class="vr-val font-mono">{kfit.sizeFormatted} ({kfit.sizeBytes.toLocaleString()} bytes)</span>
+          <span class="vr-val font-mono" data-kfit-size-bytes>{kfit.sizeFormatted} ({kfit.sizeBytes.toLocaleString()} bytes)</span>
         </div>
         <div class="v-row">
           <span class="vr-label">Android Support</span>
@@ -43,14 +43,14 @@ const { kfit, jarvis } = releases;
         </div>
         <div class="v-row">
           <span class="vr-label">Release Date</span>
-          <span class="vr-val font-mono">{kfit.publishedAt}</span>
+          <span class="vr-val font-mono" data-kfit-date>{kfit.publishedAt}</span>
         </div>
         <div class="v-row v-row-col">
           <div class="v-hash-header">
             <span class="vr-label">SHA-256 Checksum</span>
             <button
               class="copy-hash-btn"
-              data-hash={kfit.sha256}
+              data-hash={kfit.sha256} data-kfit-sha-copy
               data-product="KFit for Android"
               type="button"
               aria-label="Copy KFit SHA-256 Checksum"
@@ -58,7 +58,7 @@ const { kfit, jarvis } = releases;
               Copy Checksum
             </button>
           </div>
-          <code class="hash-display font-mono">{kfit.sha256}</code>
+          <code class="hash-display font-mono" data-kfit-sha>{kfit.sha256}</code>
         </div>
       </div>
     </div>

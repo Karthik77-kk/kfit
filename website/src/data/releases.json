@@ -1,17 +1,17 @@
 {
   "kfit": {
     "name": "KFit for Android",
-    "version": "v3.0.619",
-    "buildNumber": 619,
-    "sizeBytes": 224058638,
-    "sizeFormatted": "214 MB",
-    "sha256": "c1a149a2447eff7416fae2493227bce37f04226eb914d1d6b3e8e24531b84451",
-    "apkUrl": "https://github.com/Karthik77-kk/kfit/releases/latest/download/kfit.apk",
-    "releaseUrl": "https://github.com/Karthik77-kk/kfit/releases/latest",
-    "minSdk": 24,
-    "minAndroid": "Android 7.0 (API 24)",
+    "version": "v4.0.768",
+    "buildNumber": 768,
+    "sizeBytes": 46746602,
+    "sizeFormatted": "45 MB",
+    "sha256": "a42fce942ed9a0bb8286849519636d16b4617950a1da7ddd118565bd707f3570",
+    "apkUrl": "https://github.com/Karthik77-kk/kfit/releases/download/v4.0.768/kfit.apk",
+    "releaseUrl": "https://github.com/Karthik77-kk/kfit/releases/tag/v4.0.768",
+    "minSdk": 26,
+    "minAndroid": "Android 8.0 (API 26)",
     "supportedAndroid": "Android 8.0+",
-    "publishedAt": "2026-10-18"
+    "publishedAt": "2026-12-20"
   },
   "jarvis": {
     "name": "JARVIS Voice Assistant",

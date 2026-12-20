@@ -111,7 +111,7 @@ const { kfit, jarvis, web, gymworld } = releases;
       <details class="tech-expandable">
         <summary class="tech-toggle">Technical architecture &rarr;</summary>
         <div class="tech-content">
-          Runs fully on-device using SQLite with at-rest encryption via SQLCipher. Hardware key attestation (Android TEE/StrongBox) and in-app biometric lock secure your logs. Optional Supabase cloud sync provides encrypted multi-device backup.
+          Local data in SQLite with at-rest encryption via SQLCipher and optional biometric lock. Optional Supabase sync for multi-device backup; optional AI features use your own Gemini key.
         </div>
       </details>
 
@@ -357,7 +357,7 @@ const { kfit, jarvis, web, gymworld } = releases;
         </div>
         <div class="feature-item">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>
-          <span>Zero cloud dependency for local reasoning: fully private on your device</span>
+          <span>Local logging on-device; Live voice runs on Google Gemini cloud</span>
         </div>
         <div class="feature-item">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>

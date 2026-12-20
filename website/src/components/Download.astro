@@ -8,6 +8,7 @@ import Principles from './ecosystem/Principles.astro';
 import SideloadGuide from './ecosystem/SideloadGuide.astro';
 import ReleaseVerification from './ecosystem/ReleaseVerification.astro';
 import CreatorStory from './ecosystem/CreatorStory.astro';
+import Faq from './ecosystem/Faq.astro';
 
 interface Props {
   isStandalone?: boolean;
@@ -45,7 +46,10 @@ const { isStandalone = false } = Astro.props;
     <!-- 8. Cryptographic Release Verification -->
     <ReleaseVerification />
 
-    <!-- 9. Creator & Craft Philosophy -->
+    <!-- 9. FAQ / trust -->
+    <Faq />
+
+    <!-- 10. Creator & Craft Philosophy -->
     <CreatorStory />
   </div>
 </div>
