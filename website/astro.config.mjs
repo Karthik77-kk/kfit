@@ -1,6 +1,6 @@
 import { defineConfig } from 'astro/config';
 
 export default defineConfig({
-  site: 'https://karthikfitness.pages.dev',
+  site: 'https://download.getkfit.app',
   compressHTML: true,
 });

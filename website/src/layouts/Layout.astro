@@ -10,7 +10,7 @@ interface Props {
 }
 
 const {
-  title = 'KFit — Fitness tracking that stays out of your way',
+  title = 'Download KFit for Android — Free Indian Calorie & Protein Tracker (APK)',
   description = 'Log Indian meals in plain language. Track workouts, body composition, hydration and trends locally on your device. Works offline, account optional, zero subscriptions.',
   canonical,
   noindex = false,
@@ -21,7 +21,7 @@ const canonicalURL = canonical ? new URL(canonical) : new URL(Astro.url.pathname
 const ogImageURL = new URL('/og-image.png', canonicalURL);
 ---
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en-IN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -53,25 +53,18 @@ const ogImageURL = new URL('/og-image.png', canonicalURL);
 
     <!-- Schema.org SoftwareApplication JSON-LD (configurable) -->
     {enableStructuredData && (
-      <script type="application/ld+json">
-        {
-          "@context": "https://schema.org",
-          "@type": "SoftwareApplication",
-          "name": "KFit",
-          "operatingSystem": "Android, Web",
-          "applicationCategory": "HealthAndFitnessApplication",
-          "offers": {
-            "@type": "Offer",
-            "price": "0",
-            "priceCurrency": "USD"
-          },
-          "description": "Fitness tracking that stays out of your way. Engineered for authentic Indian nutrition and private performance.",
-          "author": {
-            "@type": "Person",
-            "name": "Karthik M"
-          }
-        }
-      </script>
+      <script type="application/ld+json" set:html={JSON.stringify({
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "KFit — Indian Calorie & Protein Tracker",
+        "url": "https://download.getkfit.app/",
+        "downloadUrl": "https://download.getkfit.app/kfit.apk",
+        "operatingSystem": "Android 8.0+",
+        "applicationCategory": "HealthAndFitnessApplication",
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "INR" },
+        "description": "Free Indian calorie and protein tracker with workouts and weight tracking. Works offline, account optional.",
+        "author": { "@type": "Person", "name": "Karthik M" }
+      })} />
     )}
 
     <!-- Inline Apple Theme Pre-paint Init (Zero FOUT & Dynamic System Sync) -->
@@ -124,36 +117,31 @@ const ogImageURL = new URL('/og-image.png', canonicalURL);
         bar.style.width = `${Math.min(pct, 100)}%`;
       }, { passive: true });
 
-      // Dynamically sync and update all KFit release download targets from GitHub Releases
+      // Sync download + version/size/date/SHA atomically from ONE GitHub payload.
+      // Static HTML is a pinned, self-consistent release; if the fetch fails or
+      // lacks a digest, nothing is rewritten, so the checksum always matches.
       (function() {
-        const fallbackUrl = 'https://github.com/Karthik77-kk/kfit/releases/latest/download/kfit.apk';
-        document.querySelectorAll<HTMLAnchorElement>('[data-kfit-dl]').forEach((btn) => {
-          btn.href = fallbackUrl;
-        });
-
         fetch('https://api.github.com/repos/Karthik77-kk/kfit/releases/latest')
           .then((res) => (res.ok ? res.json() : null))
           .then((data) => {
-            if (!data || !data.tag_name) return;
+            const asset = data?.assets?.find((a: any) => a.name === 'kfit.apk');
+            const digest = typeof asset?.digest === 'string' ? asset.digest.replace(/^sha256:/, '') : '';
+            if (!data?.tag_name || !asset?.browser_download_url || !/^[0-9a-f]{64}$/.test(digest)) return;
             const tag = data.tag_name;
-            const asset = data.assets?.find((a: any) => a.name === 'kfit.apk');
-            const sizeFormatted = asset
-              ? `${Math.round(asset.size / (1024 * 1024))} MB`
-              : '214 MB';
-            const dlUrl = asset?.browser_download_url || fallbackUrl;
-
+            const sizeMb = `${Math.round(asset.size / (1024 * 1024))} MB`;
+            const date = (data.published_at || '').slice(0, 10);
             document.querySelectorAll<HTMLAnchorElement>('[data-kfit-dl]').forEach((btn) => {
-              btn.href = dlUrl;
-              btn.setAttribute('title', `Download KFit APK (${tag}, ${sizeFormatted})`);
+              btn.href = asset.browser_download_url;
+              btn.setAttribute('title', `Download KFit APK (${tag}, ${sizeMb})`);
             });
-
-            document.querySelectorAll('.drawer-dl-text').forEach((span) => {
-              span.textContent = `Download KFit APK (${tag})`;
-            });
-
-            document.querySelectorAll('.v-version-tag, [data-kfit-version]').forEach((el) => {
-              el.textContent = tag;
-            });
+            document.querySelectorAll('.drawer-dl-text').forEach((el) => { el.textContent = `Download KFit APK (${tag})`; });
+            document.querySelectorAll('[data-kfit-version]').forEach((el) => { el.textContent = tag; });
+            document.querySelectorAll('[data-kfit-size]').forEach((el) => { el.textContent = sizeMb; });
+            document.querySelectorAll('[data-kfit-size-bytes]').forEach((el) => { el.textContent = `${sizeMb} (${asset.size.toLocaleString()} bytes)`; });
+            if (date) document.querySelectorAll('[data-kfit-date]').forEach((el) => { el.textContent = date; });
+            document.querySelectorAll('[data-kfit-sha]').forEach((el) => { el.textContent = digest; });
+            document.querySelectorAll('[data-kfit-sha-copy]').forEach((el) => { el.setAttribute('data-hash', digest); });
+            document.querySelectorAll<HTMLAnchorElement>('[data-kfit-release]').forEach((el) => { if (data.html_url) el.href = data.html_url; });
           })
           .catch(() => {});
       })();

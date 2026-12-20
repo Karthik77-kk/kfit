@@ -1,0 +1,32 @@
+---
+import releases from '../../data/releases.json';
+const { kfit } = releases;
+const faqs = [
+  ['Why is KFit not on the Play Store?', 'KFit is distributed directly as a signed APK from GitHub Releases. That keeps the core free with no store account needed. Android will ask you to allow installs from your browser once — you can turn that permission back off after installing.'],
+  ['Is the direct APK safe?', 'Every release is signed, and the SHA-256 checksum on this page always matches the APK it downloads. If Android Play Protect warns about an unknown app, that is the standard warning for any direct APK — check the version and checksum here before choosing Install anyway.'],
+  ['How do updates work?', 'KFit checks for new releases and can update in-app, or you can download the latest APK from this page. Your local data stays on your phone across updates.'],
+  ['Does AI cost money or need a key?', 'Core tracking — Indian food database, barcode, workouts, weight — is free and works offline with no account. Optional AI features (meal photo scan, voice coach) use your own Google Gemini API key, so that input goes to Google; nothing is sent unless you use those features.'],
+  ['What data leaves my phone?', 'Nothing by default: logs live in an encrypted local database. Data leaves only if you sign in for sync, use AI features with your Gemini key, or enable diagnostics. See the Privacy page for details.'],
+  ['I am on iPhone or desktop — can I use KFit?', 'Yes. Open KFit Web (getkfit.app) in your browser; it installs as a PWA and can sync with the Android app if you create an account.'],
+];
+---
+<section class="section faq-section" id="faq">
+  <div class="section-heading">
+    <span class="section-label">FAQ</span>
+    <h2 class="section-title">Before you download.</h2>
+    <p class="section-subtitle">Free direct APK · <span data-kfit-version>{kfit.version}</span> · <span data-kfit-size>{kfit.sizeFormatted}</span> · {kfit.supportedAndroid}. Read our <a href="/privacy">Privacy Policy</a> and <a href="/terms">Terms</a>.</p>
+  </div>
+  <div class="faq-list">
+    {faqs.map(([q, a]) => (
+      <details class="faq-item"><summary>{q}</summary><p>{a}</p></details>
+    ))}
+  </div>
+  <p class="medical-note">KFit is not a medical device and does not diagnose, treat, cure, or prevent any medical condition. Nutrition values are estimates — consult a healthcare professional for medical or dietary advice.</p>
+</section>
+<style>
+  .faq-list { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 12px; }
+  .faq-item { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius-xl); padding: 18px 22px; }
+  .faq-item summary { cursor: pointer; font-weight: 700; color: var(--text-heading); }
+  .faq-item p { color: var(--muted); line-height: 1.6; margin: 12px 0 0; }
+  .medical-note { max-width: 820px; margin: 24px auto 0; color: var(--muted2); font-size: 13px; line-height: 1.6; text-align: center; }
+</style>
