@@ -327,8 +327,33 @@ jobs:
           TAG="v${NAME%.*}.${CODE}"
           echo "code=${CODE}"  >> $GITHUB_OUTPUT
           echo "tag=${TAG}"    >> $GITHUB_OUTPUT
-          echo "label=${TAG}"  >> $GITHUB_OUTPUT
           echo "Release will be ${TAG} (versionCode ${CODE})"
+
+          # People see a short version (4.0.0, 4.0.1, 4.0.2 …): the release title and the
+          # app's versionName. The TAG keeps the commit count, because every installed app
+          # decides by its last number whether a release is newer. The next short version
+          # is one more than the one in the newest KFit release's title; a new
+          # major.minor in pubspec starts at .0. Stops when that title can't be read:
+          # a guessed number could be one that was already used.
+          BASE="${NAME%.*}"
+          NEWEST=$(gh release list --repo ${{ github.repository }} --limit 100 --exclude-drafts \
+                     --json tagName,name \
+                     --jq '[.[] | select(.tagName | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))]
+                           | max_by(.tagName | split(".") | last | tonumber) | "\(.tagName) \(.name)"') \
+            || { echo "::error::Could not read the releases to find the next version number."; exit 1; }
+          LTAG="${NEWEST%% *}"; LSHORT="${NEWEST#* }"; LSHORT="${LSHORT#v}"
+          if ! printf '%s' "$LSHORT" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::The newest KFit release (${LTAG}) has the title '${LSHORT}', not a version like v4.0.1. Give it its version as the title and run again."
+            exit 1
+          fi
+          SHORT="${BASE}.0"
+          # A title equal to the tag is from before the short numbers.
+          if [ "v${LSHORT}" != "$LTAG" ] && [ "${LSHORT%.*}" = "$BASE" ]; then
+            SHORT="${BASE}.$(( ${LSHORT##*.} + 1 ))"
+          fi
+          echo "short=${SHORT}"   >> $GITHUB_OUTPUT
+          echo "label=v${SHORT}"  >> $GITHUB_OUTPUT
+          echo "People will see it as v${SHORT} (newest so far: ${LTAG}, shown as v${LSHORT})"
 
           # For a PATCH we must target the version users are actually RUNNING — i.e.
           # the last published RELEASE, not this commit count. Patches don't cut a
@@ -351,8 +376,14 @@ jobs:
                  2>/dev/null || true)
             LC="${LT##*.}"
             if printf '%s' "$LC" | grep -qE '^[0-9]+$'; then
-              echo "release_version=${NAME}+${LC}" >> $GITHUB_OUTPUT
-              echo "Patch will target release ${NAME}+${LC} (from ${LT})"
+              # The versionName that release was built with: its short version, or
+              # pubspec's for one from before the short numbers.
+              RN="$NAME"
+              if [ "$LT" = "$LTAG" ] && [ "v${LSHORT}" != "$LTAG" ]; then
+                RN="$LSHORT"
+              fi
+              echo "release_version=${RN}+${LC}" >> $GITHUB_OUTPUT
+              echo "Patch will target release ${RN}+${LC} (from ${LT})"
             else
               echo "::error::Could not determine a release to patch (latest kfit tag='${LT}'). A patch needs an existing release baseline."
               exit 1
@@ -887,7 +918,7 @@ jobs:
           full_release() {
             shorebird release android --artifact apk --flutter-version=3.44.5 \
               --target-platform android-arm64 -- \
-              "${FLAGS[@]}" --build-number=${{ steps.ver.outputs.code }}
+              "${FLAGS[@]}" --build-name=${{ steps.ver.outputs.short }} --build-number=${{ steps.ver.outputs.code }}
           }
 
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ github.event.inputs.publish }}" != "true" ]; then
@@ -902,7 +933,7 @@ jobs:
             echo "🔎 Validation build (dispatch) — plain flutter build, no Shorebird release registered."
             # Plain flutter build has no Shorebird --target-platform prepend, so
             # pass single-ABI arm64 here to keep the validation build fast/small.
-            flutter build apk --release --target-platform android-arm64 "${FLAGS[@]}" --build-number=${{ steps.ver.outputs.code }}
+            flutter build apk --release --target-platform android-arm64 "${FLAGS[@]}" --build-name=${{ steps.ver.outputs.short }} --build-number=${{ steps.ver.outputs.code }}
           elif [ "$MODE" = "patch" ]; then
             echo "🩹 Silent patch → release ${{ steps.ver.outputs.release_version }}"
             # NOTE: `shorebird patch` has NO --flutter-version option (unlike
@@ -1077,6 +1108,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           NEW_TAG: ${{ steps.ver.outputs.tag }}
+          NEW_SHORT: ${{ steps.ver.outputs.short }}
           NEW_BUILD: ${{ steps.ver.outputs.code }}
         run: |
           set +e
@@ -1170,10 +1202,11 @@ jobs:
             --arg     fromSha256 "$FROM_SHA" \
             --argjson toBuild   "$NEW_BUILD" \
             --arg     toTag     "$NEW_TAG" \
+            --arg     versionName "$NEW_SHORT" \
             --arg     toSha256  "$TO_SHA" \
             --argjson patchSize "$PATCH_BYTES" \
             --arg     patchSha256 "$PATCH_SHA" \
-            '{fromBuild:$fromBuild, fromTag:$fromTag, fromSha256:$fromSha256, toBuild:$toBuild, toTag:$toTag, toSha256:$toSha256, patchSize:$patchSize, patchSha256:$patchSha256}' \
+            '{fromBuild:$fromBuild, fromTag:$fromTag, fromSha256:$fromSha256, toBuild:$toBuild, toTag:$toTag, versionName:$versionName, toSha256:$toSha256, patchSize:$patchSize, patchSha256:$patchSha256}' \
             > "$OUT/patch.json"
 
           echo "patch_ready=true" >> "$GITHUB_OUTPUT"
@@ -1237,7 +1270,7 @@ jobs:
           BYTES=$(stat -c%s build/app/outputs/flutter-apk/kfit.apk)
           MB=$(awk -v b="$BYTES" 'BEGIN{printf "%.0f", b/1048576}')
           {
-            echo "### What's new in ${{ steps.ver.outputs.tag }}"
+            echo "### What's new in ${{ steps.ver.outputs.label }}"
             echo ""
             echo "$CHANGES"
             echo ""
