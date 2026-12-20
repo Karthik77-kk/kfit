@@ -1,7 +1,8 @@
 {
   "kfit": {
     "name": "KFit for Android",
-    "version": "v4.0.768",
+    "version": "v4.0.1",
+    "tag": "v4.0.768",
     "buildNumber": 768,
     "sizeBytes": 46746602,
     "sizeFormatted": "45 MB",
@@ -16,6 +17,7 @@
   "jarvis": {
     "name": "JARVIS Voice Assistant",
     "version": "v1.0.80",
+    "tag": "jarvis-v1.0.80",
     "buildNumber": 80,
     "sizeBytes": 98594409,
     "sizeFormatted": "94 MB",

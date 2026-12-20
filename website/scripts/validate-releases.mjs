@@ -36,9 +36,14 @@ for (const productKey of requiredProducts) {
     continue;
   }
 
-  // 1. Version tag
-  if (!product.version || typeof product.version !== 'string') {
-    errors.push(`[${productKey}] Invalid or missing version`);
+  // 1. Display version (user-facing, e.g. v4.0.1) vs release tag
+  // (e.g. v4.0.768, where 768 is the build number). They differ on purpose:
+  // the site shows `version`; download URLs are pinned to `tag`.
+  if (!product.version || !/^v\d+\.\d+\.\d+$/.test(product.version)) {
+    errors.push(`[${productKey}] Invalid or missing display version (want vX.Y.Z): "${product.version}"`);
+  }
+  if (!product.tag || typeof product.tag !== 'string') {
+    errors.push(`[${productKey}] Invalid or missing release tag`);
   }
 
   // 2. SHA-256 validation (must be 64-char lowercase hex)
@@ -50,8 +55,11 @@ for (const productKey of requiredProducts) {
   if (!product.apkUrl || !product.apkUrl.endsWith('.apk')) {
     errors.push(`[${productKey}] apkUrl must end with .apk: "${product.apkUrl}"`);
   }
-  if (!product.apkUrl.includes(`/releases/download/${product.version}/`) && !product.apkUrl.includes(`/releases/download/${productKey}-${product.version}/`)) {
-    errors.push(`[${productKey}] apkUrl must be pinned to its version tag so size/SHA always match the download: "${product.apkUrl}"`);
+  if (!product.apkUrl.includes(`/releases/download/${product.tag}/`)) {
+    errors.push(`[${productKey}] apkUrl must be pinned to its release tag (${product.tag}) so size/SHA always match the download: "${product.apkUrl}"`);
+  }
+  if (product.releaseUrl && !product.releaseUrl.endsWith(`/releases/tag/${product.tag}`)) {
+    errors.push(`[${productKey}] releaseUrl must point at its release tag (${product.tag}): "${product.releaseUrl}"`);
   }
 
   // 4. File size check
