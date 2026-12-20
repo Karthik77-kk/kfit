@@ -1,0 +1,191 @@
+---
+import Layout from '../layouts/Layout.astro';
+import Nav from '../components/Nav.astro';
+import Footer from '../components/Footer.astro';
+
+// Values from IFCT 2017 (ICMR-NIN) for raw ingredients and INDB 2024 for
+// cooked dishes; USDA FoodData Central only where IFCT has no entry
+// (soya chunks, curd). Every number carries its basis (dry / raw / cooked)
+// and every serving carries grams. See "Sources & method" on the page.
+const rows = [
+  // food, basis, protein/100g, kcal/100g, serving, protein/serving, kcal/serving, source
+  ['Soya chunks', 'dry, as bought', '51.5 g', '327', '30 g dry', '15.4 g', '~98', 'USDA (no IFCT entry)'],
+  ['Moong dal', 'dry / raw', '23.9 g', '326', '30 g dry', '7.2 g', '~98', 'IFCT 2017'],
+  ['Moong dal, cooked', 'home-style, cooked', '~2.7 g', '~50', '1 bowl, 277 g', '7.4 g', '138', 'INDB'],
+  ['Rajma (red kidney beans)', 'dry / raw', '19.9 g', '299', '30 g dry', '6.0 g', '~90', 'IFCT 2017'],
+  ['Rajma curry', 'cooked', '5.9 g', '143', '1 small bowl, 120 g', '7.1 g', '172', 'INDB'],
+  ['Chole (chana curry)', 'cooked', '6.1 g', '163', '1 small bowl, 120 g', '7.3 g', '196', 'INDB'],
+  ['Paneer', 'plain, as bought', '18.9 g', '258–305*', '50 g', '9.4 g', '129–153*', 'IFCT 2017'],
+  ['Egg, whole', 'raw', '13.3 g', '135', '1 egg, ~50 g', '~6.6 g', '~68', 'IFCT 2017'],
+  ['Chicken breast, skinless', 'raw', '21.8 g', '168', '150 g raw', '32.7 g', '252', 'IFCT 2017'],
+  ['Curd / dahi, whole-milk', 'as bought', '3.5 g', '61', '1 katori, 150 g', '5.2 g', '~92', 'USDA (no IFCT entry)'],
+  ['Milk, cow, whole', 'as bought', '3.3 g', '73', '1 glass, 200 g', '6.6 g', '146', 'IFCT 2017'],
+  ['Roti / chapati, plain, no ghee', 'cooked', '5.8 g', '202', '1 piece, 36 g', '2.1 g', '73', 'INDB'],
+  ['Idli', 'steamed', '4.8 g', '138', '1 idli, 25 g', '1.2 g', '34', 'INDB'],
+  ['Dosa, plain', 'cooked', '—†', '—†', '1 dosa, 36 g', '3.7 g', '138', 'INDB'],
+  ['Sambar', 'cooked', '3.3 g', '97', '1 bowl, 257 g', '8.6 g', '249', 'INDB'],
+  ['Poha, vegetable', 'cooked', '4.9 g', '180', '1 bowl, 98 g', '4.8 g', '177', 'INDB'],
+  ['Upma, rava', 'cooked', '3.3 g', '148', '1 bowl, 106 g', '3.5 g', '157', 'INDB'],
+  ['Biryani, vegetable', 'cooked', '3.1 g', '174', '1 plate, 302 g', '9.5 g', '526', 'INDB'],
+  ['Biryani, mutton', 'cooked', '7.4 g', '191', '1 plate, 208 g', '15.3 g', '396', 'INDB'],
+];
+---
+
+<Layout
+  title="Indian Food Protein Chart: Per 100g & Per Katori | KFit"
+  description="Protein and calories in roti, dal, paneer, dosa, idli, rajma, soya chunks and more — per 100g and per serving, from IFCT 2017 (ICMR-NIN) and INDB. Estimates, with sources."
+  canonical="https://download.getkfit.app/indian-food-protein-chart"
+>
+  <Nav />
+  <main class="chart-main">
+    <div class="container chart-container">
+      <div class="chart-header">
+        <span class="chart-badge">Nutrition reference</span>
+        <h1>Protein in Indian food: chart per 100g and per serving</h1>
+        <p class="chart-date">Last checked: December 20, 2026 · Sources: IFCT 2017 (ICMR-NIN), INDB, USDA</p>
+      </div>
+
+      <div class="chart-card">
+        <section class="chart-section">
+          <h2>The short answer</h2>
+          <p>
+            Among the foods on this chart, soya chunks carry the most protein per 100g dry
+            (51.5&nbsp;g), followed by dry dals (moong dal 23.9&nbsp;g) and paneer (18.9&nbsp;g).
+            But dry numbers mislead: a katori of cooked dal made from 30&nbsp;g dry dal gives
+            roughly 7&nbsp;g protein, not 24&nbsp;g. One egg is about 6.6&nbsp;g, one 36&nbsp;g
+            roti about 2.1&nbsp;g. Always check whether a number is dry, raw, or cooked — and
+            how many grams the "serving" actually is.
+          </p>
+        </section>
+
+        <section class="chart-section">
+          <h2>The chart</h2>
+          <div class="chart-table-wrap">
+            <table class="chart-table">
+              <thead>
+                <tr>
+                  <th>Food</th><th>Basis</th><th>Protein /100g</th><th>kcal /100g</th>
+                  <th>Typical serving</th><th>Protein /serving</th><th>kcal /serving</th><th>Source</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr>{r.map((c) => <td>{c}</td>)}</tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p class="chart-note">
+            * Paneer: sources citing the same IFCT entry disagree on calories and fat
+            (258 vs 305 kcal/100g) because fat depends on the milk and pressing. Protein
+            (18.9 g/100g) is consistent. Your pack label beats this chart.
+          </p>
+          <p class="chart-note">
+            † Dosa: published per-piece values imply a per-100g figure whose weight basis
+            could not be confirmed, so we show per-piece only rather than guess.
+          </p>
+        </section>
+
+        <section class="chart-section">
+          <h2>Dry vs cooked: the number that misleads everyone</h2>
+          <p>
+            "Dal has 24g protein" is true per 100g <em>dry</em>. Nobody eats 100g dry dal.
+            Cooked, it absorbs water: 30g dry moong dal becomes a bowl with about 7.2–7.4g
+            protein. The same trap applies to rajma and soya chunks — log the basis you
+            actually weighed. Chicken goes the other way: it loses water when cooked, so
+            cooked chicken shows more protein per 100g than the 21.8g raw figure above.
+          </p>
+          <p>
+            "Katori" and "bowl" are not units either — the bowls in this chart range from
+            98g (poha) to 277g (dal). That is why every serving above carries grams.
+            Weigh your usual serving once; after that, your eye is calibrated.
+          </p>
+        </section>
+
+        <section class="chart-section">
+          <h2>Common questions</h2>
+          <h3>How much protein is in 1 roti?</h3>
+          <p>About 2.1g for a 36g plain roti (73 kcal, INDB). A 25g phulka is ~51 kcal and a 50g roti ~101 kcal — piece size decides everything, and ghee adds calories on top.</p>
+          <h3>How much protein is in 100g paneer?</h3>
+          <p>18.9g (IFCT 2017). Calories depend on fat content: published figures for the same entry range 258–305 kcal/100g, so check your pack.</p>
+          <h3>How much protein is in 1 katori of dal?</h3>
+          <p>About 7g if it was made from 30g dry dal. The dry figure (23.9g/100g) is not what lands in your bowl.</p>
+          <h3>Why do websites disagree on these numbers?</h3>
+          <p>Different bases (dry vs cooked), different serving weights, and different recipe assumptions for oil and ghee. A number without a basis and a gram weight is not comparable to any other number.</p>
+        </section>
+
+        <section class="chart-section">
+          <h2>Track it instead of memorising it</h2>
+          <p>
+            KFit is a free Indian calorie and protein tracker for Android. Core logging
+            works offline with no account. AI photo/voice logging uses your own free
+            Gemini key — AI identifies the food, the database calculates, and you confirm
+            before anything is saved.
+          </p>
+          <p><a class="chart-cta" href="/download?utm_source=seo&amp;utm_medium=protein-chart">Download KFit free</a></p>
+        </section>
+
+        <section class="chart-section">
+          <h2>Sources &amp; method</h2>
+          <p>
+            Raw ingredients: IFCT 2017 (ICMR-National Institute of Nutrition). Cooked
+            dishes: INDB (Indian Nutrient Databank) standard recipes. Soya chunks and curd
+            have no IFCT entry, so those rows use USDA FoodData Central. Serving values
+            marked with ~ are arithmetic from the per-100g value, not separate measurements.
+            Found an error? Tell us via the <a href="/contact">contact page</a> and we will
+            fix the chart.
+          </p>
+          <p>
+            Values are estimates for typical home recipes from published food tables. Your
+            portion, oil/ghee, and recipe will change the numbers — treat this chart as a
+            starting point, not a lab result for your plate. This chart is general nutrition
+            information, not medical or diet advice. If you have a health condition, are
+            pregnant, or take medication affected by diet, talk to your doctor or a
+            registered dietitian.
+          </p>
+        </section>
+      </div>
+    </div>
+  </main>
+  <Footer />
+</Layout>
+
+<style>
+  .chart-main { padding: 120px 0 80px; }
+  .chart-container { max-width: 920px; }
+  .chart-header { margin-bottom: 32px; }
+  .chart-badge {
+    display: inline-block; font-size: 12px; font-weight: 600; letter-spacing: 0.06em;
+    text-transform: uppercase; color: var(--apple-blue); margin-bottom: 14px;
+  }
+  .chart-header h1 {
+    font-size: clamp(30px, 5vw, 44px); font-weight: 800; color: var(--text-heading);
+    letter-spacing: -0.03em; margin: 0 0 10px; line-height: 1.15;
+  }
+  .chart-date { font-size: 14px; color: var(--muted); }
+  .chart-card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: var(--radius-xl); padding: 48px; box-shadow: var(--card-shadow);
+  }
+  .chart-section { margin-bottom: 36px; }
+  .chart-section:last-child { margin-bottom: 0; }
+  .chart-section h2 {
+    font-size: 20px; font-weight: 700; color: var(--text-heading);
+    letter-spacing: -0.02em; margin: 0 0 14px; padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .chart-section h3 { font-size: 16px; font-weight: 600; color: var(--text-heading); margin: 18px 0 8px; }
+  .chart-section p { font-size: 15px; line-height: 1.65; color: var(--muted); margin: 0 0 12px; }
+  .chart-section a { color: var(--apple-blue); text-decoration: underline; }
+  .chart-table-wrap { overflow-x: auto; margin: 16px 0; }
+  .chart-table { width: 100%; border-collapse: collapse; font-size: 14px; color: var(--muted); white-space: nowrap; }
+  .chart-table th, .chart-table td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+  .chart-table th { color: var(--text-heading); font-weight: 600; background: var(--bg-subtle); }
+  .chart-note { font-size: 13px !important; }
+  .chart-cta {
+    display: inline-block; padding: 12px 22px; border-radius: 999px;
+    background: var(--text-heading); color: var(--card) !important;
+    font-weight: 600; text-decoration: none !important;
+  }
+  @media (max-width: 600px) { .chart-card { padding: 28px 20px; } }
+</style>
