@@ -70,7 +70,9 @@ env:
   # Must match the required status check on JARVIS/main exactly.
   CONTEXT: Verify (analyze + test)
   # A "pending" verdict older than this is treated as abandoned and re-run.
-  STALE_PENDING_MINUTES: "45"
+  # Must exceed the verify job timeout (55) plus matrix queueing, or a long
+  # verify is duplicated while still running and verdicts race.
+  STALE_PENDING_MINUTES: "65"
   GATE_MARKER: "<!-- jarvis-public-gate -->"
 
 jobs:
@@ -118,9 +120,9 @@ jobs:
               # Newest first: this check's latest state and when it was set, and when the
               # latest run claimed the head (its most recent pending status).
               ST=$(gh api "repos/$PRIVATE_REPO/commits/$SHA/statuses?per_page=100" --jq \
-                     '[.[] | select(.context == env.CONTEXT)] | "\(.[0].state // "none")|\(.[0].updated_at // "")|\([.[] | select(.state == "pending")][0].created_at // "")"' \
+                     '[.[] | select(.context == env.CONTEXT)] | "\(.[0].state // "none")|\(.[0].updated_at // "")|\([.[] | select(.state == "pending")][0].created_at // "")|\([.[] | select(.state == "error")] | length)"' \
                      2>/dev/null || echo "none||")
-              IFS='|' read -r STATE UPDATED CLAIMED <<< "$ST"
+              IFS='|' read -r STATE UPDATED CLAIMED ERRORS <<< "$ST"
               UPDATED_S=$(date -u -d "${UPDATED:-@0}" +%s 2>/dev/null || echo 0)
               CLAIMED_S=$(date -u -d "${CLAIMED:-@0}" +%s 2>/dev/null || echo 0)
               case "$STATE" in
@@ -128,7 +130,20 @@ jobs:
                   # Green is green: a request for a green head is answered already.
                   [ -n "$ONLY" ] && echo "PR #$NUM: ${SHA:0:7} is already green."
                   continue ;;
-                failure|error)
+                error)
+                  # error is not a verdict (cancelled/timed-out run): the poll
+                  # retries it, capped per SHA so a head that always times
+                  # out cannot starve the queue (kfit gate lesson, #483).
+                  if [ "${ERRORS:-0}" -ge 2 ]; then
+                    [ -n "$ONLY" ] && echo "PR #$NUM: ${SHA:0:7} error cap reached."
+                    continue
+                  fi
+                  if [ -n "$ONLY" ] && [ "$CLAIMED_S" -ge "$REQ" ]; then
+                    echo "PR #$NUM: ${SHA:0:7} was checked after this request (error)."
+                    continue
+                  fi
+                  echo "PR #$NUM: re-running ${SHA:0:7} (error, not a verdict)." ;;
+                failure)
                   # Without a PR number, every verdict stands. With one, a verdict answers the
                   # request only when its run started after the request: a run that started
                   # before may have read an older PR body (the brain check reads it), and a
@@ -433,7 +448,12 @@ jobs:
             auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
             git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" \
               fetch -q origin +refs/heads/main:refs/remotes/origin/main || return 1
-            python3 service/scripts/check_brain.py --pr "${{ matrix.pr }}" --repo-dir .
+            # Checker from main, never the PR's copy: a PR must not weaken
+            # its own brain check (the kfit gate already does this).
+            mkdir -p /tmp/brain-main/scripts
+            git show origin/main:service/scripts/check_brain.py > /tmp/brain-main/scripts/check_brain.py || return 1
+            git show origin/main:service/brain_check.py > /tmp/brain-main/brain_check.py || return 1
+            python3 /tmp/brain-main/scripts/check_brain.py --pr "${{ matrix.pr }}" --repo-dir .
           }
           check "Repo brain declaration" brain_check_step
 

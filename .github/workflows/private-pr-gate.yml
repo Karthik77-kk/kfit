@@ -43,7 +43,12 @@ on:
 concurrency:
   # NOT cancel-in-progress. Runs pick up different PRs, so cancelling a running
   # one loses that PR's result and it waits another full cycle.
-  group: private-pr-gate
+  # Grouped per explicit PR (or 'poll'): GitHub keeps only ONE pending run per
+  # group, so with a single global group every queued poll/dispatch cancelled
+  # the previous queued one (2026-12-26: runs 51932986922 + 51933524835
+  # cancelled while 51931566991 repaired PR #483). An explicit dispatch for a
+  # PR now queues only behind runs for that same PR, never behind polls.
+  group: private-pr-gate-${{ github.event.inputs.pr || github.event.client_payload.pr || 'poll' }}
   cancel-in-progress: false
 
 permissions:
@@ -85,6 +90,12 @@ jobs:
           fi
 
           ONLY="${{ github.event.inputs.pr || github.event.client_payload.pr || '' }}"
+          # Only a human workflow_dispatch forces a re-run past a verdict.
+          # repository_dispatch is the private side's fast path and must
+          # dedupe against statuses like the poll does, or it duplicates a
+          # full gate run for a PR already gated/running (2026-12-26).
+          FORCE=0
+          [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "$ONLY" ] && FORCE=1
 
           PRS=$(gh pr list --repo "$PRIVATE_REPO" --state open --base main \
                   --json number,headRefOid,baseRefOid,headRefName,title,isDraft --limit 50)
@@ -101,7 +112,7 @@ jobs:
             # which would burn the public repo's goodwill and swamp the queue.
             # An explicit workflow_dispatch for one PR overrides that, which is
             # how you force a re-run.
-            if [ -z "$ONLY" ]; then
+            if [ "$FORCE" -eq 0 ]; then
               # Both required contexts. success/failure are verdicts and
               # terminal. error is NOT a verdict (cancelled/timed-out job):
               # treating it as terminal stranded kfit-app PR #483 blocked
@@ -122,7 +133,7 @@ jobs:
                     AGE_MIN=$(echo "$STATUSES" | jq -r --arg c "$CTX" \
                       '[.[] | select(.context == $c)] | first | .created_at // empty' \
                       | { read -r ts; [ -n "$ts" ] && echo $(( ($(date +%s) - $(date -d "$ts" +%s)) / 60 )) || echo 0; } || echo 0)
-                    [ "$AGE_MIN" -le 95 ] && SKIP=1
+                    [ "$AGE_MIN" -le 110 ] && SKIP=1
                     ;;
                   error)
                     ERRORS=$(gh api "repos/$PRIVATE_REPO/commits/$SHA/statuses?per_page=100" \
@@ -141,10 +152,14 @@ jobs:
               if [ "$SKIP" -eq 2 ]; then continue; fi
               if [ "$REPORTED" -gt 0 ] && [ "$SKIP" -eq 1 ]; then continue; fi
               if [ "$REPORTED" -gt 0 ]; then
-                # All reported contexts are success/failure verdicts.
+                # Skip only when BOTH contexts carry verdicts. One success
+                # and the other missing is the repaired-head trap: Verify
+                # posts to the repair head, Migrations only ever reported
+                # on the original SHA, and skipping here stranded the PR
+                # green-but-unmergeable forever. Missing context = select.
                 NONVERDICT=$(echo "$STATUSES" | jq -r --arg a "$CONTEXT" \
                   '[.[] | select((.context == $a or .context == "Migrations + RLS tests") and .state != "success" and .state != "failure")] | length')
-                [ "$NONVERDICT" -eq 0 ] && continue
+                [ "$NONVERDICT" -eq 0 ] && [ "$REPORTED" -ge 2 ] && continue
               fi
             fi
 
@@ -172,7 +187,7 @@ jobs:
     # after a full-suite failure was cancelled mid-revalidation
     # (2026-12-26, kfit-app PR #483, run 51926876300). Non-ai-fix PRs never
     # enter the loop and keep the fast 25 min cap.
-    timeout-minutes: ${{ startsWith(matrix.ref, 'ai-fix/') && 90 || 25 }}
+    timeout-minutes: ${{ startsWith(matrix.ref, 'ai-fix/') && 105 || 25 }}
     strategy:
       fail-fast: false
       # One PR at a time. These are free minutes but not infinite runners, and
@@ -397,6 +412,7 @@ jobs:
         env:
           HEAD_REF: ${{ matrix.ref }}
           PR_NUM: ${{ matrix.pr }}
+          MATRIX_SHA: ${{ matrix.sha }}
           BASE_SHA: ${{ matrix.base }}
           GEMINI_API_KEY_LOGS: ${{ secrets.GEMINI_API_KEY_LOGS }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY_LOGS || secrets.GEMINI_API_KEY }}
@@ -417,6 +433,51 @@ jobs:
 
           HEAD_REF="${HEAD_REF:-}"
           MAX_REPAIRS=3
+
+          # Owner already approved this PR (auto-merge armed, approved
+          # review, or /approve comment)? Then exhaustion must not
+          # auto-close it out from under the owner (2026-12-26: #483 had
+          # auto-merge + /approve and was still auto-closed). Leave it open
+          # with a failure comment instead. Checked at close time only.
+          owner_approved() {
+            [ -n "$LOCAL_PUSH_TOKEN" ] || return 1
+            local pr_json
+            pr_json=$(GH_TOKEN="$LOCAL_PUSH_TOKEN" gh api "repos/$PRIVATE_REPO/pulls/$PR_NUM" 2>/dev/null || echo '{}')
+            [ "$(echo "$pr_json" | jq -r '.auto_merge != null')" = "true" ] && return 0
+            local approved
+            approved=$(GH_TOKEN="$LOCAL_PUSH_TOKEN" gh api --paginate "repos/$PRIVATE_REPO/pulls/$PR_NUM/reviews" \
+              --jq '[.[] | select(.state == "APPROVED")] | length' 2>/dev/null || echo 0)
+            [ "${approved:-0}" -gt 0 ] && return 0
+            local approve_comments
+            approve_comments=$(GH_TOKEN="$LOCAL_PUSH_TOKEN" gh api --paginate "repos/$PRIVATE_REPO/issues/$PR_NUM/comments" \
+              --jq '[.[] | select(.author_association == "OWNER" and (.body | test("^/approve\\b")))] | length' 2>/dev/null || echo 0)
+            [ "${approve_comments:-0}" -gt 0 ]
+          }
+
+          # Terminal repair failure: auto-close only when the owner has not
+          # approved; otherwise comment and leave the PR for the owner.
+          close_or_report() {
+            local reason="$1"
+            if [ -z "$LOCAL_PUSH_TOKEN" ]; then return 0; fi
+            # A human push during a long repair run must never be closed
+            # and branch-deleted by an exhaustion path that never saw it.
+            local live_head
+            live_head=$(GH_TOKEN="$LOCAL_PUSH_TOKEN" gh api "repos/$PRIVATE_REPO/pulls/$PR_NUM" --jq .head.sha 2>/dev/null || echo "")
+            if [ -n "$live_head" ] && [ "$live_head" != "$(git rev-parse HEAD)" ] && [ "$live_head" != "${MATRIX_SHA:-}" ]; then
+              echo "PR head moved during the run; leaving it open."
+              GH_TOKEN="$LOCAL_PUSH_TOKEN" gh pr comment "$PR_NUM" --repo "$PRIVATE_REPO" \
+                --body "Automated repair exhausted on the previous head: $reason. The PR head has since moved, so it was left open for re-gating." || true
+              return 0
+            fi
+            if owner_approved; then
+              echo "Owner approved this PR; leaving it open instead of auto-closing."
+              GH_TOKEN="$LOCAL_PUSH_TOKEN" gh pr comment "$PR_NUM" --repo "$PRIVATE_REPO" \
+                --body "Automated repair exhausted: $reason. Leaving this PR open because owner approval/auto-merge is already recorded; it needs a human fix or a manual close." || true
+            else
+              GH_TOKEN="$LOCAL_PUSH_TOKEN" gh pr close "$PR_NUM" --repo "$PRIVATE_REPO" --delete-branch \
+                --comment "Auto-closing AI fix PR: $reason." || true
+            fi
+          }
           ATTEMPT=0
           # Set when a repair attempt failed without changing the code
           # (analyze rejected the patch, or the repair call timed out).
@@ -539,7 +600,7 @@ jobs:
                   echo "Auto-repair exhausted ($MAX_REPAIRS attempts). Auto-closing failed AI fix PR to unblock queue."
                   # --delete-branch: a closed ai-fix branch is litter. The PR keeps
                   # its diff after the branch is gone (refs/pull/N/head).
-                  GH_TOKEN="$LOCAL_PUSH_TOKEN" gh pr close "$PR_NUM" --repo "$PRIVATE_REPO" --delete-branch --comment "Auto-closing AI fix PR: automated checks ($FAILURE_STAGE) failed after $MAX_REPAIRS repair attempts." || true
+                  close_or_report "automated checks ($FAILURE_STAGE) failed after $MAX_REPAIRS repair attempts"
                 fi
                 exit 1
               fi
@@ -564,13 +625,24 @@ jobs:
             # burn 7 models x 180s = 21 min and blow the job timeout math.
             # A timeout (124) is a retryable repair failure, not a verdict
             # on the PR, so it must not auto-close.
+            # Repair engine from main, never the PR head: the PR's copy is
+            # PR-controlled code and this call holds the Gemini key. A PR
+            # that edits repair_patch.js gets its scripts tested by the
+            # telemetry step, but cannot execute them here with secrets.
+            if [ ! -f /tmp/repair-tools/repair_patch.js ]; then
+              mkdir -p /tmp/repair-tools
+              for f in $(git ls-tree --name-only origin/main tools/telemetry/ | grep '\.js$'); do
+                git show "origin/main:$f" > "/tmp/repair-tools/$(basename "$f")"
+              done
+            fi
             set +e
-            GEMINI_API_KEY_LOGS="$API_KEY" GITHUB_TOKEN="$LOCAL_GITHUB_TOKEN" timeout -k 30 600 node tools/telemetry/repair_patch.js \
+            GEMINI_API_KEY_LOGS="$API_KEY" GITHUB_TOKEN="$LOCAL_GITHUB_TOKEN" timeout -k 30 600 node /tmp/repair-tools/repair_patch.js \
                  --error-file "$LOG_FILE" \
                  --repo-dir . \
                  --target "$TARGET_DART" \
                  --base "$BASE_SHA" \
-                 --failure-stage "$FAILURE_STAGE"
+                 --failure-stage "$FAILURE_STAGE" \
+                 --attempt "$ATTEMPT"
             REPAIR_RC=$?
             set -e
             if [ "$REPAIR_RC" -eq 124 ]; then
@@ -580,7 +652,7 @@ jobs:
               if [ "$ATTEMPT" -ge "$MAX_REPAIRS" ]; then
                 echo "::error::Auto-repair exhausted ($MAX_REPAIRS attempts, last repair timed out)."
                 if [ -n "$LOCAL_PUSH_TOKEN" ]; then
-                  GH_TOKEN="$LOCAL_PUSH_TOKEN" gh pr close "$PR_NUM" --repo "$PRIVATE_REPO" --delete-branch --comment "Auto-closing AI fix PR: automated checks ($FAILURE_STAGE) failed after $MAX_REPAIRS repair attempts." || true
+                  close_or_report "automated checks ($FAILURE_STAGE) failed after $MAX_REPAIRS repair attempts"
                 fi
                 exit 1
               fi
@@ -589,11 +661,23 @@ jobs:
               continue
             fi
             if [ "$REPAIR_RC" -ne 0 ]; then
-              echo "::error::repair_patch.js was unable to synthesize a valid repair."
-              if [ -n "$LOCAL_PUSH_TOKEN" ]; then
-                GH_TOKEN="$LOCAL_PUSH_TOKEN" gh pr close "$PR_NUM" --repo "$PRIVATE_REPO" --delete-branch --comment "Auto-closing AI fix PR: automated repair engine could not synthesize a valid fix for $FAILURE_STAGE." || true
+              # Synthesis failure (exit 2: no distinct valid patch; other
+              # nonzero: engine error) is a spent attempt, not a verdict.
+              # It used to auto-close immediately, before MAX_REPAIRS was
+              # reached (2026-12-26: #483 closed at attempt 2 of 3 after
+              # 503/503/timeout/non-distinct). Retry like a timed-out
+              # repair; close only at true exhaustion.
+              echo "::warning::Repair attempt $ATTEMPT could not synthesize a valid repair (rc=$REPAIR_RC)."
+              git checkout lib/ test/ 2>/dev/null || true
+              git clean -fd lib/ test/ 2>/dev/null || true
+              if [ "$ATTEMPT" -ge "$MAX_REPAIRS" ]; then
+                echo "::error::Auto-repair exhausted ($MAX_REPAIRS attempts, last repair could not synthesize a fix)."
+                close_or_report "automated repair engine could not synthesize a valid fix for $FAILURE_STAGE after $MAX_REPAIRS repair attempts"
+                exit 1
               fi
-              exit 1
+              RETRY_STAGE="$FAILURE_STAGE"
+              RETRY_LOG="$LOG_FILE"
+              continue
             fi
 
             # Pre-validate repaired code syntax before git commit
@@ -606,7 +690,7 @@ jobs:
               if [ "$ATTEMPT" -ge "$MAX_REPAIRS" ]; then
                 echo "::error::Auto-repair exhausted ($MAX_REPAIRS attempts, last patch failed analyze)."
                 if [ -n "$LOCAL_PUSH_TOKEN" ]; then
-                  GH_TOKEN="$LOCAL_PUSH_TOKEN" gh pr close "$PR_NUM" --repo "$PRIVATE_REPO" --delete-branch --comment "Auto-closing AI fix PR: automated checks ($FAILURE_STAGE) failed after $MAX_REPAIRS repair attempts." || true
+                  close_or_report "automated checks ($FAILURE_STAGE) failed after $MAX_REPAIRS repair attempts"
                 fi
                 exit 1
               fi
@@ -614,6 +698,22 @@ jobs:
               # and repair again, feeding the model the analyze errors.
               RETRY_STAGE="flutter analyze (repaired patch)"
               RETRY_LOG="/tmp/ci_errors/syntax_check.log"
+              continue
+            fi
+
+            # Guards re-run on repaired code: a repair must not introduce a
+            # hardcoded credential and still earn a success verdict.
+            SECRET_PATTERN='hf_[A-Za-z0-9]{30}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+            if grep -rEn "$SECRET_PATTERN" lib/ test/ .github/ | grep -v 'gate-allow-token'; then
+              echo "::warning::Repaired code contains a hardcoded credential. Discarding patch."
+              git checkout lib/ test/ 2>/dev/null || true
+              git clean -fd lib/ test/ 2>/dev/null || true
+              if [ "$ATTEMPT" -ge "$MAX_REPAIRS" ]; then
+                close_or_report "repaired code kept introducing a hardcoded credential"
+                exit 1
+              fi
+              RETRY_STAGE="secret scan (repaired patch)"
+              RETRY_LOG="$LOG_FILE"
               continue
             fi
 
@@ -627,7 +727,13 @@ jobs:
 
             git commit -m "fix(telemetry): auto-repair $FAILURE_STAGE failure"
             if [ -n "$LOCAL_PUSH_TOKEN" ]; then
-              PUSH_TOKEN="$LOCAL_PUSH_TOKEN" git push "https://x-access-token:${LOCAL_PUSH_TOKEN}@github.com/${PRIVATE_REPO}.git" "HEAD:${HEAD_REF}"
+              if ! PUSH_TOKEN="$LOCAL_PUSH_TOKEN" git push "https://x-access-token:${LOCAL_PUSH_TOKEN}@github.com/${PRIVATE_REPO}.git" "HEAD:${HEAD_REF}"; then
+                # Local HEAD is now an unpushed commit; the verdict must go
+                # to the PR's real head, not a SHA GitHub may not know.
+                mkdir -p /tmp/ci_errors && touch /tmp/ci_errors/push_failed
+                echo "::error::Repair push rejected (branch moved?)."
+                exit 1
+              fi
               echo "Pushed repaired commit to ${HEAD_REF}. Retesting immediately in this runner..."
             else
               echo "::error::PUSH_TOKEN not available to push repair."
@@ -653,11 +759,32 @@ jobs:
             *) STATE=failure; DESC="Failed — see the run log" ;;
           esac
           TARGET_SHA=$(git rev-parse HEAD 2>/dev/null || echo "${{ matrix.sha }}")
+          if [ -f /tmp/ci_errors/push_failed ]; then
+            TARGET_SHA="${{ matrix.sha }}"; STATE=error; DESC="Repair push rejected"
+          fi
           gh api -X POST "repos/$PRIVATE_REPO/statuses/$TARGET_SHA" \
             -f state="$STATE" \
             -f context="$CONTEXT" \
             -f description="$DESC" \
             -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          # Repair pushed a new head: Migrations only ever reported on the
+          # original SHA, and branch protection needs both contexts on the
+          # head that merges. Repairs touch lib/test Dart only; if the
+          # repair diff vs the original SHA has no supabase/ change and
+          # Migrations passed there, carry that verdict to the new head.
+          if [ "$STATE" = "success" ] && [ "$TARGET_SHA" != "${{ matrix.sha }}" ]; then
+            if ! git diff --name-only "${{ matrix.sha }}" "$TARGET_SHA" | grep -q '^supabase/'; then
+              MIG=$(gh api "repos/$PRIVATE_REPO/commits/${{ matrix.sha }}/status" \
+                --jq '[.statuses[] | select(.context == "Migrations + RLS tests")] | first | .state // "none"' 2>/dev/null || echo none)
+              if [ "$MIG" = "success" ]; then
+                gh api -X POST "repos/$PRIVATE_REPO/statuses/$TARGET_SHA" \
+                  -f state=success \
+                  -f context="Migrations + RLS tests" \
+                  -f description="Carried over: repair changed no supabase files" \
+                  -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+              fi
+            fi
+          fi
 
       - name: Notify owner and record gate verification for AI fix PR
         if: always() && job.status == 'success'
