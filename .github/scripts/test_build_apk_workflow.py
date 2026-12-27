@@ -6,11 +6,10 @@ Run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 from __future__ import annotations
 
 import os
-import re
+import shutil
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 
@@ -58,16 +57,22 @@ def load_workflow(path: Path) -> dict:
     return data
 
 
-def _extract_manifest_patch_python(step_run: str) -> str:
-    match = re.search(
-        r"# Patch AndroidManifest with required permissions[^\n]*\n"
-        r"python3 - << 'PYEOF'\n(.*?)\nPYEOF",
-        step_run,
-        re.DOTALL,
-    )
-    if not match:
-        raise AssertionError("Could not locate AndroidManifest python3 patch block in build_apk.yml")
-    return textwrap.dedent(match.group(1))
+def _find_bash() -> str:
+    """Return a usable bash executable (preferring Git Bash over Windows' WSL stub)."""
+    if sys.platform == "win32":
+        git_exe = shutil.which("git")
+        candidates = [
+            Path(git_exe).resolve().parents[1] / "bin" / "bash.exe" if git_exe else None,
+            Path(r"C:\Program Files\Git\bin\bash.exe"),
+            Path(r"C:\Program Files (x86)\Git\bin\bash.exe"),
+        ]
+        for candidate in candidates:
+            if candidate and candidate.is_file():
+                return str(candidate)
+    bash_exe = shutil.which("bash")
+    if not bash_exe:
+        raise AssertionError("bash executable not found")
+    return bash_exe
 
 
 @unittest.skipIf(yaml is None, "PyYAML not installed")
@@ -108,39 +113,65 @@ class BuildApkWorkflowTest(unittest.TestCase):
             scaffold["run"],
         )
 
-    def test_manifest_permission_patch_preserves_all_labels(self) -> None:
+    def test_signing_step_preserves_all_manifest_labels(self) -> None:
         workflow = load_workflow(WORKFLOWS / "build_apk.yml")
         steps = workflow["jobs"]["build"]["steps"]
-        sign_step = next(
-            (s for s in steps if "signing" in s.get("name", "").lower() and "run" in s),
-            None,
-        )
+        sign_step = next((s for s in steps if s.get("id") == "sign"), None)
         self.assertIsNotNone(sign_step)
-        self.assertIn("=== Signing + permissions configured ===", sign_step["run"])
 
-        py_script = _extract_manifest_patch_python(sign_step["run"])
+        bash_exe = _find_bash()
         with tempfile.TemporaryDirectory() as tmp:
-            manifest_path = Path(tmp) / "android" / "app" / "src" / "main" / "AndroidManifest.xml"
+            tmp_path = Path(tmp)
+            manifest_path = tmp_path / "android" / "app" / "src" / "main" / "AndroidManifest.xml"
             manifest_path.parent.mkdir(parents=True, exist_ok=True)
-            manifest_path.write_text(SAMPLE_MANIFEST, encoding="utf-8")
+            manifest_path.write_text(SAMPLE_MANIFEST, encoding="utf-8", newline="\n")
+
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            keytool_stub = bin_dir / "keytool"
+            keytool_stub.write_text(
+                "#!/bin/sh\n"
+                "echo 'SHA256: AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:"
+                "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99'\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            keytool_stub.chmod(0o755)
+
+            script_path = tmp_path / "run_sign_step.sh"
+            script_path.write_text(sign_step["run"], encoding="utf-8", newline="\n")
+
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+            env["GITHUB_OUTPUT"] = "github_output.txt"
+            env["ANDROID_KEYSTORE_BASE64"] = "ZHVtbXk="
+            env["ANDROID_KEYSTORE_PASSWORD"] = "dummy-password"
+            env["ANDROID_KEY_ALIAS"] = "kfit"
 
             proc = subprocess.run(
-                [sys.executable, "-c", py_script],
-                cwd=tmp,
+                [bash_exe, "-e", script_path.name],
+                cwd=tmp_path,
+                env=env,
                 stdin=subprocess.DEVNULL,
                 check=False,
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
             updated = manifest_path.read_text(encoding="utf-8")
+            gradle_exists = (tmp_path / "android" / "app" / "build.gradle").is_file()
+            github_output = (tmp_path / "github_output.txt").read_text(encoding="utf-8")
 
-        self.assertIn("Manifest patched with pedometer permission", proc.stdout)
-        self.assertIn('android:name="android.permission.ACTIVITY_RECOGNITION"', updated)
+        self.assertNotIn('android:label="K"', updated)
         self.assertIn('android:label="KFit"', updated)
         self.assertIn('android:label="KFit Notes"', updated)
         self.assertIn('android:label="K Notes"', updated)
         self.assertIn('android:label="K Journal"', updated)
+        self.assertIn('android:name="android.permission.ACTIVITY_RECOGNITION"', updated)
+        self.assertIn("Manifest patched with pedometer permission", proc.stdout)
+        self.assertIn("=== Signing + permissions configured ===", proc.stdout)
+        self.assertTrue(gradle_exists)
+        self.assertIn("sha256=aabbccdd", github_output)
 
 
 if __name__ == "__main__":
