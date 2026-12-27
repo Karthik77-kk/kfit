@@ -584,7 +584,7 @@ jobs:
           echo "=== gradle-wrapper.properties ==="
           cat android/gradle/wrapper/gradle-wrapper.properties
 
-      - name: Configure app signing + patch app name
+      - name: Configure app signing + permissions
         # Keystore + credentials come from encrypted repo secrets (moved out of this
         # file — it used to hold the base64 keystore and its plaintext password
         # directly in committed source, which any repo viewer could read). Same
@@ -734,9 +734,6 @@ jobs:
           print('build.gradle written with release signing + desugaring')
           PYEOF
 
-          # Patch app label to "K"
-          sed -i 's/android:label="[^"]*"/android:label="K"/' android/app/src/main/AndroidManifest.xml
-
           # Patch AndroidManifest with required permissions (pedometer only).
           python3 - << 'PYEOF'
           path = 'android/app/src/main/AndroidManifest.xml'
@@ -754,7 +751,7 @@ jobs:
           print('Manifest patched with pedometer permission')
           PYEOF
 
-          echo "=== Signing + label + permissions configured ==="
+          echo "=== Signing + permissions configured ==="
 
       - name: Verify build.gradle signing config
         run: |
