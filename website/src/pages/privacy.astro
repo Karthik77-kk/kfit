@@ -3,7 +3,7 @@ import Layout from '../layouts/Layout.astro';
 import Nav from '../components/Nav.astro';
 import Footer from '../components/Footer.astro';
 
-const LAST_UPDATED = 'December 20, 2026';
+const LAST_UPDATED = 'December 28, 2026';
 ---
 
 <Layout
@@ -31,8 +31,8 @@ const LAST_UPDATED = 'December 20, 2026';
         </section>
 
         <section class="legal-section">
-          <h2>2. What Data Leaves Your Phone (When Enabled)</h2>
-          <p>Data leaves your device only when you explicitly opt in to connected features:</p>
+          <h2>2. What Data Leaves Your Phone</h2>
+          <p>What you log leaves your device only when you turn on a connected feature. Crash and usage reports (section D) are on from the start, and you can turn them off:</p>
           
           <h3>A. Optional Cloud Sync &amp; Backups</h3>
           <p>
@@ -51,7 +51,8 @@ const LAST_UPDATED = 'December 20, 2026';
           <ul>
             <li>When you scan a meal or ask the coach, your image or prompt is transmitted directly to Google's API endpoints.</li>
             <li>Your API key is stored encrypted on your phone, using the Android Keystore. If you are signed in, it is also saved to your KFit account in our cloud database, so your other devices can use it. Signing out removes it from that phone.</li>
-            <li>Depending on your Gemini API tier (free vs. paid), Google's API terms of service govern how prompts are processed. KFit servers never intercept or store your meal photos.</li>
+            <li><strong>Free AI without a key:</strong> if you are signed in and turn it on, your photos, your messages, and the food, workout and body data the AI needs to answer go to Google Gemini through our server, which passes them on and keeps none of them. Your voice goes straight to Google. We store only how much you used each day, for 30 days.</li>
+            <li>Depending on your Gemini API tier (free vs. paid), Google's API terms of service govern how prompts are processed. With the free AI, Google may use what is sent to improve its products. KFit servers never store your meal photos.</li>
           </ul>
 
           <h3>C. Barcode &amp; Nutrition Lookups</h3>
@@ -59,16 +60,17 @@ const LAST_UPDATED = 'December 20, 2026';
             When searching for packaged foods or scanning barcodes, the app queries public databases including <strong>Open Food Facts</strong> and <strong>USDA FoodData Central</strong>. These lookups transmit only the barcode number or search query string without user identifiers.
           </p>
 
-          <h3>D. Diagnostics &amp; Crash Reports (Opt-In)</h3>
+          <h3 id="diagnostics">D. Crash &amp; Usage Reports (On, Can Be Turned Off)</h3>
           <p>
-            To monitor app stability and fix bugs, KFit can collect diagnostic telemetry:
+            To find and fix problems, and to know how many people use it, KFit sends diagnostic reports, with and without an account:
           </p>
           <ul>
-            <li>Diagnostics are collected <strong>only for signed-in users</strong> who have <em>"Share diagnostics"</em> enabled in Settings.</li>
-            <li>Reports include error codes, device OS version, app version, and operation latency.</li>
-            <li><strong>We never collect or transmit your logged meals, body statistics, journal notes, or photos in telemetry.</strong></li>
-            <li>All telemetry events are automatically purged after <strong>30 days</strong>.</li>
-            <li>You can disable diagnostics at any time in <em>Settings &rarr; Your data &rarr; Share diagnostics</em>, which immediately deletes any locally queued telemetry.</li>
+            <li>They say what went wrong, how long things took, which screens and features were used, and the app version.</li>
+            <li><strong>They never contain the meals, body measurements, workouts, notes or photos you log.</strong></li>
+            <li>If you are signed in, they carry your account ID.</li>
+            <li>If you are not signed in, they carry a <strong>random number that KFit makes up on your phone</strong>. It is not your name, your phone number or a device ID, it is not part of your backups, and nothing is sent before the app has told you about it. Your IP address is not stored with the reports. If you sign in later, reports from the same use of the app can show that the number and the account belong together.</li>
+            <li>They are deleted after <strong>30 days</strong>.</li>
+            <li>You can turn them off at any time in <em>Settings &rarr; Security &rarr; Share Diagnostics</em>. That also deletes the random number and any reports still waiting on your phone.</li>
           </ul>
 
           <h3>E. Notifications (Opt-In)</h3>
@@ -89,8 +91,8 @@ const LAST_UPDATED = 'December 20, 2026';
             KFit complies with the Digital Personal Data Protection (DPDP) Act, 2023 of India:
           </p>
           <ul>
-            <li><strong>Lawful Basis &amp; Consent:</strong> We process personal data solely on the basis of your explicit consent and for providing the fitness tracking services you request.</li>
-            <li><strong>Purpose Limitation:</strong> Data collected is used strictly for fitness tracking, synchronization, and error resolution. We do not sell data, build advertising profiles, or monetize your personal health information.</li>
+            <li><strong>Lawful Basis &amp; Consent:</strong> We process what you log solely on the basis of your explicit consent and for providing the fitness tracking services you request. Crash and usage reports are described in section 2D and can be turned off at any time.</li>
+            <li><strong>Purpose Limitation:</strong> Data collected is used strictly for fitness tracking, synchronization, finding and fixing problems, and counting how many people use KFit. We do not sell data, build advertising profiles, or monetize your personal health information.</li>
             <li><strong>Data Storage Localization:</strong> Cloud synchronization data is hosted in the <strong>AWS ap-south-1 (Mumbai)</strong> region.</li>
           </ul>
         </section>
@@ -128,12 +130,12 @@ const LAST_UPDATED = 'December 20, 2026';
               <tbody>
                 <tr>
                   <td><strong>Supabase / AWS</strong></td>
-                  <td>User authentication, database sync &amp; backups</td>
+                  <td>User authentication, database sync, backups, and crash &amp; usage reports</td>
                   <td>Mumbai, India (AWS ap-south-1)</td>
                 </tr>
                 <tr>
                   <td><strong>Google Gemini</strong></td>
-                  <td>Natural language parsing &amp; meal photo scans (via user API key)</td>
+                  <td>Natural language parsing &amp; meal photo scans (with your own API key, or the free AI)</td>
                   <td>Google Global Cloud</td>
                 </tr>
                 <tr>
@@ -159,7 +161,7 @@ const LAST_UPDATED = 'December 20, 2026';
         <section class="legal-section">
           <h2>7. Updates to this Policy</h2>
           <p>
-            If we make material changes to how we handle user data, we will update this page and present an updated terms acceptance notice within the KFit mobile application.
+            If we make material changes to how we handle user data, we will update this page and tell you inside the KFit mobile application.
           </p>
         </section>
 
