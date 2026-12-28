@@ -162,7 +162,11 @@ jobs:
           # wants them in that order, and because a schema-only diff is
           # readable in a way a combined dump is not.
           supabase db dump --db-url "$SUPABASE_DB_URL" -f backups/_schema.sql
-          supabase db dump --db-url "$SUPABASE_DB_URL" --data-only -f backups/_data.sql
+          #
+          # Without the diagnostics: the privacy page says that they are gone after
+          # 30 days, so they must not live on in here.
+          supabase db dump --db-url "$SUPABASE_DB_URL" --data-only \
+            --exclude public.telemetry_events -f backups/_data.sql
 
           # Fail on an empty dump rather than committing one. A zero-byte
           # backup that overwrites a good one is worse than no backup at all,
@@ -222,6 +226,9 @@ jobs:
           BACKUP_REPO: Karthik77-kk/kfit-backups
           ALLOW_OVERWRITE: ${{ github.event.inputs.allow_overwrite || 'false' }}
         run: |
+          # The pushes below go through sed. Without this a refused push would
+          # look like a backup that worked.
+          set -o pipefail
           git config --global user.name "Karthik M"
           git config --global user.email "iammrkarthik2002@gmail.com"
 
