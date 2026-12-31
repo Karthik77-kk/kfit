@@ -6,6 +6,10 @@ name: Daily telemetry triage
 # opens a one-file fix PR when the evidence points at one file. It also closes
 # open alert issues once a newer build runs without their errors.
 #
+# The website sends to the same table. Its errors get an alert issue of their
+# own (`telemetry-alert-web`), because its code is in kfit-web and it is
+# released many times a week. Nothing here diagnoses or repairs those.
+#
 # It runs here rather than in kfit-app for the same reason every other CI job
 # does: kfit-app's Actions minutes are capped, and a long Gemini fallback chain
 # no longer fits in them.
@@ -232,7 +236,9 @@ jobs:
             --output-summary /tmp/telemetry_summary.md \
             --output-prompt /tmp/ai_prompt.json \
             --output-tracking /tmp/telemetry_tracking.json \
-            --output-digest /tmp/telemetry_digest.md
+            --output-digest /tmp/telemetry_digest.md \
+            --output-web-alert /tmp/web_alert.md \
+            --output-web-tracking /tmp/web_tracking.json
 
       - name: AI diagnosis
         env:
@@ -334,6 +340,10 @@ jobs:
           node app/tools/telemetry/close_fixed_issues.js \
             --tracking /tmp/telemetry_tracking.json \
             --repo "$PRIVATE_REPO"
+          node app/tools/telemetry/close_fixed_issues.js \
+            --tracking /tmp/web_tracking.json \
+            --label telemetry-alert-web \
+            --repo "$PRIVATE_REPO"
 
       - name: Create or update alert issue
         if: (github.event_name == 'schedule' || inputs.create_issue) && !inputs.test_target_file
@@ -354,6 +364,33 @@ jobs:
               --title "🚨 [Telemetry Alert] New regression on the latest build ($DATE)" \
               --label "telemetry-alert,bug" \
               --body-file /tmp/telemetry_summary.md
+          fi
+
+      - name: Create or update the website's alert issue
+        if: always() && (github.event_name == 'schedule' || inputs.create_issue) && !inputs.test_target_file
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PAT }}
+          DATE: ${{ steps.guard.outputs.date }}
+        run: |
+          if ! jq -e '(.new_count // 0) > 0' /tmp/web_tracking.json > /dev/null 2>&1; then
+            echo "No new error on the website's newest build; no issue."
+            exit 0
+          fi
+          BUILD=$(jq -r '.latest_build | tonumber | floor' /tmp/web_tracking.json)
+          printf '\nTo turn a place in the code into a file and a line, in kfit-web:\n`node scripts/decode-stack.mjs %s assets/file.js:line:column`\n' "$BUILD" >> /tmp/web_alert.md
+          EXISTING=$(gh issue list --repo "$PRIVATE_REPO" --label telemetry-alert-web --state open --json number -q '.[0].number // empty')
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$PRIVATE_REPO" --body-file /tmp/web_alert.md > /dev/null
+            echo "Commented on the website's open alert issue #$EXISTING."
+          else
+            # Harmless when the label is already there.
+            gh label create telemetry-alert-web --repo "$PRIVATE_REPO" --color 0E8A16 \
+              --description "New errors on the website" > /dev/null 2>&1 || true
+            gh issue create --repo "$PRIVATE_REPO" \
+              --title "🌐 [Telemetry Alert] New error on the website ($DATE)" \
+              --label "telemetry-alert-web,bug" \
+              --body-file /tmp/web_alert.md > /dev/null
+            echo "Opened an alert issue for the website."
           fi
 
       - name: Archive daily check report to kfit-backups
