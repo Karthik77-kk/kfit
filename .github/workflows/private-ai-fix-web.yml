@@ -5,8 +5,9 @@ name: Look after website fixes (kfit-web)
 #
 #   checks failed  →  a model repairs the fix and pushes, and the gate runs again.
 #                     Three times at most, then the pull request is closed.
-#   checks passed  →  the owner is told. It is merged when they merge it, or
-#                     write `/approve` (private-auto-merge-web.yml).
+#   checks passed  →  the owner is told, with an issue here that their phone
+#                     opens. It is merged when they merge it, or write
+#                     `/approve` on it or on that issue (private-auto-merge-web.yml).
 #
 # kfit-app does the repair inside its gate. Here it is a job of its own, because
 # the gate runs what a model wrote: its tests. This job holds the keys and only
@@ -20,13 +21,18 @@ on:
   workflow_run:
     workflows: ["Private PR Quality Gate (kfit-web)"]
     types: [completed]
+  # The owner's answer on the notice.
+  issue_comment:
+    types: [created]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: private-ai-fix-web
+  # Anybody may comment here. What others write gets a group of its own, or it
+  # would push a waiting run out of the queue.
+  group: ${{ github.event_name == 'issue_comment' && github.event.comment.user.login != 'Karthik77-kk' && github.run_id || 'private-ai-fix-web' }}
   cancel-in-progress: false
 
 env:
@@ -35,12 +41,17 @@ env:
 jobs:
   look:
     name: Look at the open fixes
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.comment.user.login == 'Karthik77-kk' && contains(github.event.issue.title, '[Website Fix Ready]'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
       # The notice that makes the owner's phone ring.
       issues: write
+      # Starts the merge once the owner said yes on it.
+      actions: write
     outputs:
       repairs: ${{ steps.look.outputs.repairs }}
     steps:
