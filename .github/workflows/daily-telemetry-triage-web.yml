@@ -41,7 +41,7 @@ on:
         required: false
         default: true
       try_file:
-        description: 'Try the whole way with a made-up error in this file (e.g. src/domain/macros.ts). Opens a real pull request, touches no alert and no report. Blank for normal.'
+        description: 'Try the whole way with a made-up error in this file (e.g. src/domain/one-rm.ts). Opens a real pull request, touches no alert and no report. Blank for normal.'
         required: false
         default: ''
 
@@ -164,6 +164,8 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY_LOGS || secrets.GEMINI_API_KEY }}
           MODELS_TOKEN: ${{ github.token }}
           PUSH_TOKEN: ${{ secrets.RELEASE_PAT }}
+          # RELEASE_PAT may push, but not read what the checks said.
+          STATUS_TOKEN: ${{ secrets.KFIT_WEB_TOKEN }}
           GIT_AUTHOR_NAME: Karthik M
           GIT_AUTHOR_EMAIL: iammrkarthik2002@gmail.com
           GIT_COMMITTER_NAME: Karthik M
