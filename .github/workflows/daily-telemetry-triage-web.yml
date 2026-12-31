@@ -1,0 +1,222 @@
+name: Daily telemetry triage (kfit-web)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The website's own daily triage, apart from the app's (daily-telemetry-triage.yml).
+#
+# Reads what the website sent in the last day, finds errors its newest version
+# has, reads their stacks back into the source, asks Gemini what is behind them,
+# opens or updates the alert issue in kfit-web, and opens a pull request when a
+# small change to one file fixes one. It also closes alerts whose errors are
+# gone. The scripts are kfit-web's own (tools/triage); its docs/ARCHITECTURE.md
+# says how they work.
+#
+# Separate because everything about it is: other code, other language, other
+# checks, other releases. Nothing the website sends may hold up the app's run.
+#
+# What happens to the pull request afterwards is private-ai-fix-web.yml: a
+# failed check is repaired, a green one waits for the owner.
+#
+# This repo is public, so its logs are too. The scripts print numbers only.
+#
+# ## What runs next to the keys
+#
+# Only code that is on main. The fix is written by a model that has read text
+# anybody can send, so here it is compiled and linted, never run. Its tests run
+# in the pull request's gate, where no key is in reach.
+# ─────────────────────────────────────────────────────────────────────────────
+
+on:
+  schedule:
+    # 05:50 UTC = 11:20 IST, after the app's at 05:25.
+    - cron: '50 5 * * *'
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: 'Hours to look at (1-720)'
+        required: false
+        default: '24'
+      fix:
+        description: 'Open a pull request when a fix is found'
+        type: boolean
+        required: false
+        default: true
+      try_file:
+        description: 'Try the whole way with a made-up error in this file (e.g. src/domain/macros.ts). Opens a real pull request, touches no alert and no report. Blank for normal.'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-telemetry-triage-web
+  cancel-in-progress: false
+
+env:
+  PRIVATE_REPO: Karthik77-kk/kfit-web
+  DIR: /tmp/triage
+
+jobs:
+  triage:
+    name: Triage
+    runs-on: ubuntu-latest
+    # A model may think for five minutes, and is asked a few times.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      # GitHub's models are asked when Gemini's do not answer.
+      models: read
+    steps:
+      - name: Check the input
+        env:
+          HOURS: ${{ inputs.hours || '24' }}
+          TRY_FILE: ${{ inputs.try_file }}
+        run: |
+          # HOURS goes into SQL below, so only a plain number is allowed.
+          if ! [[ "$HOURS" =~ ^[0-9]{1,3}$ ]] || [ "$HOURS" -lt 1 ] || [ "$HOURS" -gt 720 ]; then
+            echo "::error::hours must be a number from 1 to 720."; exit 1
+          fi
+          if [ -n "$TRY_FILE" ] && ! [[ "$TRY_FILE" =~ ^src/[A-Za-z0-9/_.-]+\.tsx?$ ]]; then
+            echo "::error::try_file must be a file in src/."; exit 1
+          fi
+          echo "HOURS=$HOURS" >> "$GITHUB_ENV"
+          mkdir -p "$DIR"
+
+      - name: Check out kfit-web
+        uses: actions/checkout@v7
+        with:
+          repository: Karthik77-kk/kfit-web
+          ref: main
+          token: ${{ secrets.RELEASE_PAT }}
+          path: web
+          # The whole history: a version is found by the time of its commit.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        working-directory: web
+        run: npm ci
+
+      - name: Fetch what the website sent
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+          BACKUP_TOKEN: ${{ secrets.GH_BACKUP_TOKEN }}
+        run: |
+          OUT="$DIR/events.json"
+          # Seven days more than asked for: they tell a new error from an old one.
+          SINCE=$((HOURS + 168))
+          if [ -n "$SUPABASE_DB_URL" ] && psql "$SUPABASE_DB_URL" -X -q -t -A -v ON_ERROR_STOP=1 -c "
+              SELECT coalesce(json_agg(t), '[]'::json) FROM (
+                SELECT * FROM public.telemetry_events
+                WHERE created_at >= now() - interval '${SINCE} hours' AND metadata->>'origin' = 'web'
+                ORDER BY created_at DESC LIMIT 200000
+              ) t;" > "$OUT" 2>/dev/null && jq -e 'type == "array"' "$OUT" > /dev/null 2>&1; then
+            echo "Read $(jq length "$OUT") rows from the database."
+            exit 0
+          fi
+          echo "::warning::The database did not answer; using the nightly export."
+          git clone -q --depth 1 "https://x-access-token:${BACKUP_TOKEN}@github.com/Karthik77-kk/kfit-backups.git" /tmp/backups 2>/dev/null || true
+          if [ ! -f /tmp/backups/telemetry/telemetry_events.json ]; then
+            echo "::error::No export either. Nothing was looked at today."; exit 1
+          fi
+          cp /tmp/backups/telemetry/telemetry_events.json "$OUT"
+          rm -rf /tmp/backups
+          echo "Read $(jq length "$OUT") rows from the export, the app's included."
+
+      # No key here: it builds older versions of the site to read their stacks.
+      - name: Report
+        working-directory: web
+        run: node tools/triage/report.ts --events "$DIR/events.json" --hours "$HOURS" --out "$DIR"
+
+      - name: Put in the made-up error
+        if: inputs.try_file != ''
+        env:
+          TRY_FILE: ${{ inputs.try_file }}
+        run: |
+          jq -n --arg file "$TRY_FILE" '{hours: 24, latest_build: 2612310821, errors: [{
+            ref: 0, category: "crash", operation: "render", code: "TypeError", message: "Read from something that is not there",
+            count: 1, people: 1, is_new: true, screens: [], browsers: [], breadcrumbs: [], places: [($file + ":1:1")]}]}' > "$DIR/errors.json"
+          jq -n --arg file "$TRY_FILE" '[{ref: 0, file: $file,
+            cause: "This is a trial of the repair itself. No person had this error.",
+            fix: "Find one place in this file where a value could be missing, and handle it. Add a unit test."}]' > "$DIR/plan.json"
+
+      - name: Ask what is behind it
+        if: inputs.try_file == ''
+        working-directory: web
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY_LOGS || secrets.GEMINI_API_KEY }}
+          MODELS_TOKEN: ${{ github.token }}
+        run: node tools/triage/diagnose.ts --dir "$DIR" --repo-dir .
+
+      - name: Open a fix
+        if: github.event_name == 'schedule' || inputs.fix
+        # The alert is worth more than the fix.
+        continue-on-error: true
+        working-directory: web
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY_LOGS || secrets.GEMINI_API_KEY }}
+          MODELS_TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ secrets.RELEASE_PAT }}
+          GIT_AUTHOR_NAME: Karthik M
+          GIT_AUTHOR_EMAIL: iammrkarthik2002@gmail.com
+          GIT_COMMITTER_NAME: Karthik M
+          GIT_COMMITTER_EMAIL: iammrkarthik2002@gmail.com
+        run: node tools/triage/fix.ts --dir "$DIR" --repo-dir . --repo "$PRIVATE_REPO"
+
+      # Before the alert, so that a new error is not added to one that is fixed.
+      - name: Close alerts that are fixed
+        if: inputs.try_file == ''
+        continue-on-error: true
+        working-directory: web
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PAT }}
+        run: node tools/triage/close-fixed.ts --tracking "$DIR/tracking.json" --repo "$PRIVATE_REPO"
+
+      - name: Open or update the alert
+        if: inputs.try_file == ''
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PAT }}
+        run: |
+          if [ "$(jq .newCount "$DIR/tracking.json")" -eq 0 ]; then echo "Nothing new, so no alert."; exit 0; fi
+          gh label create telemetry-alert --repo "$PRIVATE_REPO" --color B60205 --description "New errors on the website" --force > /dev/null
+          OPEN=$(gh issue list --repo "$PRIVATE_REPO" --label telemetry-alert --state open --json number --jq '.[0].number // empty')
+          if [ -n "$OPEN" ]; then
+            gh issue comment "$OPEN" --repo "$PRIVATE_REPO" --body-file "$DIR/report.md" > /dev/null
+            echo "Added to the open alert #$OPEN."
+          else
+            gh issue create --repo "$PRIVATE_REPO" --title "🚨 New error on the website ($(date -u +%F))" \
+              --label "telemetry-alert,bug" --body-file "$DIR/report.md" > /dev/null
+            echo "Opened an alert."
+          fi
+
+      # The archive JARVIS reads, next to the app's.
+      - name: Archive the report to kfit-backups
+        if: always() && inputs.try_file == ''
+        env:
+          BACKUP_TOKEN: ${{ secrets.GH_BACKUP_TOKEN }}
+        run: |
+          if [ ! -f "$DIR/report.md" ]; then echo "No report to archive."; exit 0; fi
+          git clone -q --depth 1 "https://x-access-token:${BACKUP_TOKEN}@github.com/Karthik77-kk/kfit-backups.git" /tmp/archive 2>/dev/null
+          cd /tmp/archive
+          mkdir -p daily_check/web/reports
+          cp "$DIR/report.md" "daily_check/web/reports/$(date -u +%F).md"
+          cp "$DIR/report.md" daily_check/web/latest.md
+          ls daily_check/web/reports/*.md | sort -r | tail -n +91 | xargs -r rm -f
+          git config user.name "Karthik M"
+          git config user.email "iammrkarthik2002@gmail.com"
+          git add daily_check/web
+          if git diff --cached --quiet; then echo "The archive has it already."; exit 0; fi
+          git commit -q -m "report: website daily check $(date -u +%F)"
+          for attempt in 1 2 3; do
+            if git push -q origin HEAD 2>/dev/null; then echo "Archived."; exit 0; fi
+            git pull -q --rebase origin main 2>/dev/null || git rebase --abort || true
+            sleep 3
+          done
+          echo "::warning::The report could not be archived."
