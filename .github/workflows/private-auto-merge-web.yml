@@ -193,6 +193,23 @@ jobs:
                 SKIPPED=$((SKIPPED+1)); continue ;;
             esac
 
+            # A fix written by daily-telemetry-triage-web.yml waits for the
+            # owner: its cause was read from text anybody can send. The owner
+            # says yes with a comment or a label. GitHub offers no review here,
+            # because the pull request is opened under the owner's own account.
+            case "$HEAD_REF" in ai-fix/*)
+              if ! APPROVED=$(gh pr view "$NUM" --repo "$PRIVATE_REPO" --json labels,comments --jq '
+                    any(.labels[]; .name == "approved") or any(.comments[];
+                      .author.login == "Karthik77-kk" and (.body | test("^\\s*(approved?|/approve|lgtm)\\s*$"; "i")))'); then
+                APPROVED=false
+              fi
+              if [ "$APPROVED" != "true" ]; then
+                echo "PR #$NUM: a fix that waits for the owner"
+                SKIPPED=$((SKIPPED+1)); continue
+              fi
+              TITLE="${TITLE% \[skip auto-merge\]}" ;;
+            esac
+
             LT=$(echo "$TITLE" | tr '[:upper:]' '[:lower:]')
             case "$LT" in
               wip:*|*"[wip]"*|*"do not merge"*|*"[skip auto-merge]"*)

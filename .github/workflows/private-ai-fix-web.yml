@@ -1,0 +1,144 @@
+name: Look after website fixes (kfit-web)
+
+# Takes over once the gate is through with a pull request that
+# daily-telemetry-triage-web.yml opened (branch `ai-fix/…`):
+#
+#   checks failed  →  a model repairs the fix and pushes, and the gate runs again.
+#                     Three times at most, then the pull request is closed.
+#   checks passed  →  the owner is told. It is merged when they merge it, or
+#                     write `/approve` (private-auto-merge-web.yml).
+#
+# kfit-app does the repair inside its gate. Here it is a job of its own, because
+# the gate runs what a model wrote: its tests. This job holds the keys and only
+# reads the pull request. It is started from kfit-web's main, never from the
+# pull request.
+#
+# It works from what the pull requests look like now, not from the event, so a
+# lost event costs ten minutes: the gate finishes at least that often.
+
+on:
+  workflow_run:
+    workflows: ["Private PR Quality Gate (kfit-web)"]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-ai-fix-web
+  cancel-in-progress: false
+
+env:
+  PRIVATE_REPO: Karthik77-kk/kfit-web
+
+jobs:
+  look:
+    name: Look at the open fixes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The notice that makes the owner's phone ring.
+      issues: write
+    outputs:
+      repairs: ${{ steps.look.outputs.repairs }}
+    steps:
+      # Most of the time there is none, and then nothing else has to start.
+      - name: Is there anything to do
+        id: any
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PAT }}
+          HERE_TOKEN: ${{ github.token }}
+        run: |
+          FIXES=$(gh pr list --repo "$PRIVATE_REPO" --state open --limit 100 --json headRefName --jq '[.[] | select(.headRefName | startswith("ai-fix/"))] | length')
+          NOTICES=$(GH_TOKEN="$HERE_TOKEN" gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json title --jq '[.[] | select(.title | contains("[Website Fix Ready]"))] | length')
+          echo "Open fixes: $FIXES, open notices: $NOTICES."
+          if [ $((FIXES + NOTICES)) -gt 0 ]; then echo "yes=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Check out kfit-web
+        if: steps.any.outputs.yes == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: Karthik77-kk/kfit-web
+          ref: main
+          token: ${{ secrets.RELEASE_PAT }}
+          persist-credentials: false
+
+      - name: Set up Node
+        if: steps.any.outputs.yes == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+
+      - name: Tell, close, or list for repair
+        id: look
+        if: steps.any.outputs.yes == 'true'
+        env:
+          PUSH_TOKEN: ${{ secrets.RELEASE_PAT }}
+          HERE_TOKEN: ${{ github.token }}
+          # The same topic the app's fixes use (private-pr-gate.yml).
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'kfit-alerts-v2-9f4a8b2c1d0e5f7a6b3c8d1e' }}
+        run: node tools/triage/look-after.ts --repo "$PRIVATE_REPO" --here "$GITHUB_REPOSITORY"
+
+  repair:
+    name: Repair
+    needs: look
+    if: needs.look.outputs.repairs != '' && needs.look.outputs.repairs != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      models: read
+      # Reads the failed job's log, and starts the gate again when the job itself broke down.
+      actions: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJson(needs.look.outputs.repairs) }}
+    steps:
+      - name: Check out kfit-web's main
+        uses: actions/checkout@v7
+        with:
+          repository: Karthik77-kk/kfit-web
+          ref: main
+          token: ${{ secrets.RELEASE_PAT }}
+          path: main
+          persist-credentials: false
+
+      - name: Check out the fix
+        uses: actions/checkout@v7
+        with:
+          repository: Karthik77-kk/kfit-web
+          ref: ${{ matrix.sha }}
+          token: ${{ secrets.RELEASE_PAT }}
+          path: fix
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: main/package-lock.json
+
+      # Main's packages, also for the fix: nothing it holds is installed or run.
+      - name: Install dependencies
+        run: npm ci --prefix main && ln -s ../main/node_modules fix/node_modules
+
+      - name: Repair
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY_LOGS || secrets.GEMINI_API_KEY }}
+          MODELS_TOKEN: ${{ github.token }}
+          PUSH_TOKEN: ${{ secrets.RELEASE_PAT }}
+          HERE_TOKEN: ${{ github.token }}
+          GIT_AUTHOR_NAME: Karthik M
+          GIT_AUTHOR_EMAIL: iammrkarthik2002@gmail.com
+          GIT_COMMITTER_NAME: Karthik M
+          GIT_COMMITTER_EMAIL: iammrkarthik2002@gmail.com
+          BRANCH: ${{ matrix.branch }}
+        run: |
+          node main/tools/triage/repair.ts --repo-dir fix --repo "$PRIVATE_REPO" --here "$GITHUB_REPOSITORY" \
+            --pr "${{ matrix.pr }}" --branch "$BRANCH" --sha "${{ matrix.sha }}" --attempt "${{ matrix.attempt }}"
