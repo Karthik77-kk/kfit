@@ -189,7 +189,7 @@ def judge_coverage(parts: Sequence[Dict[str, Any]], floor: float) -> Tuple[str, 
     if float(percent) < floor:
         return "failure", (f"Coverage floor failed ({percent}% < {floor:g}%)\n"
                            f"Line coverage is {percent}%, which is below the required floor of {floor:g}%.")
-    return "success", f"Line coverage: {percent}% (floor {floor:g}%)"
+    return "success", f"Line coverage: {percent}% (floor {floor:g}%) hit {hit} of {total}"
 
 
 # ── The verdict ─────────────────────────────────────────────────────────────

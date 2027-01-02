@@ -394,6 +394,25 @@ jobs:
           retention-days: 1
           overwrite: true
 
+  compare:
+    name: The whole suite on one machine (comparison only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - *tools
+      - *source
+      - *flutter
+      - *pubcache
+      - name: One machine
+        working-directory: app
+        run: |
+          flutter pub get >/dev/null
+          SECONDS=0
+          flutter test --coverage > /tmp/all.log 2>&1 && echo "all passed" || echo "FAILED"
+          echo "took ${SECONDS}s"; grep -E "tests? passed" /tmp/all.log | tail -1
+          awk '/^SF:/ { skip = ($0 ~ /\.g\.dart$/) } !skip' coverage/lcov.info > coverage/lcov.measured
+          awk -F: '/^LF:/{lf+=$2} /^LH:/{lh+=$2} END{ printf "one machine: hit %d of %d = %.1f%%\n", lh, lf, lh/lf*100 }' coverage/lcov.measured
+
   # always(): a failed or cancelled run must still report, or the PR waits on "pending".
   # Runs nothing of the PR, on a machine that never did.
   verdict:
