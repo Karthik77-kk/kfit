@@ -103,16 +103,10 @@ jobs:
           sparse-checkout: .github/scripts
           persist-credentials: false
       - &source_with_history
-        name: Check out the private source (runner only)
-        uses: actions/checkout@v7
-        with:
-          repository: Karthik77-kk/JARVIS
-          ref: ${{ inputs.sha }}
-          token: ${{ secrets.JARVIS_REPO_TOKEN }}
-          path: jarvis
-          fetch-depth: 0
-          # The PR's own code runs later; it must not find a token in .git/config.
-          persist-credentials: false
+        name: Get the private source (runner only)
+        env:
+          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+        run: bash "$SCRIPTS/source.sh" history
       - name: Plan the checks
         id: plan
         working-directory: jarvis
@@ -148,8 +142,8 @@ jobs:
           . "$SCRIPTS/check.sh"
           brain_check_step() {
             # brain_check.py diffs against origin/main and reads base files at the
-            # merge base. The checkout above is a detached head with credentials
-            # stripped (persist-credentials: false), so fetch main explicitly; the
+            # merge base. The checkout above is a detached head without
+            # credentials, so fetch main explicitly; the
             # token travels in a per-command header only — nothing is written to
             # .git/config, where the PR's own code could find it.
             local auth
@@ -294,14 +288,10 @@ jobs:
     steps:
       - *tools
       - &source
-        name: Check out the private source (runner only)
-        uses: actions/checkout@v7
-        with:
-          repository: Karthik77-kk/JARVIS
-          ref: ${{ inputs.sha }}
-          token: ${{ secrets.JARVIS_REPO_TOKEN }}
-          path: jarvis
-          persist-credentials: false
+        name: Get the private source (runner only)
+        env:
+          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+        run: bash "$SCRIPTS/source.sh"
       - &app_only
         name: Leave only what the app's checks are known to read
         run: python3 -I "$SCRIPTS/app_inputs.py" jarvis

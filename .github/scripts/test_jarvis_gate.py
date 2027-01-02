@@ -333,11 +333,15 @@ class Wiring(unittest.TestCase):
         save = next(s for s in caches if "/save@" in s["uses"])
         self.assertTrue(save["if"].startswith("inputs.everything && inputs.pr == 0 && "))
 
-    def test_the_source_is_checked_out_without_leaving_the_token(self):
+    def test_the_private_source_is_fetched_quietly(self):
+        # actions/checkout would put commit titles and branch names into the public log.
         for job in VERIFY["jobs"]:
-            for step in self.steps(job):
+            steps = self.steps(job)
+            for step in steps:
                 if "actions/checkout" in step.get("uses", ""):
+                    self.assertNotIn("repository", step["with"], job)
                     self.assertIs(step["with"]["persist-credentials"], False, job)
+            self.assertEqual(sum("source.sh" in s.get("run", "") for s in steps), 1, job)
 
     def test_the_prs_own_code_never_runs_beside_the_token(self):
         for job in VERIFY["jobs"]:
@@ -474,6 +478,23 @@ class Shell(TempDir):
         git("add", "-A")
         git("commit", "-q", "-m", "base")
         return repo, git
+
+    def test_the_source_arrives_without_a_word_and_without_the_token(self):
+        repo, git = self.repo()
+        base = git("rev-parse", "HEAD")
+        git("checkout", "-q", "-b", "secret-plan")
+        git("commit", "-q", "--allow-empty", "-m", "secret title")
+        head = git("rev-parse", "HEAD")
+        git("config", "uploadpack.allowAnySHA1InWant", "true")
+        for args, commits in ((("history",), "2"), ((), "1")):
+            shutil.rmtree(self.tmp / "jarvis", ignore_errors=True)
+            out = self.run_script("source.sh", *args, HEAD_SHA=head, BASE_SHA=base, GH_TOKEN="s3cret",
+                                  SOURCE_URL=f"file://{repo}")
+            self.assertEqual((out.returncode, out.stdout, out.stderr), (0, "Got the commit.\n", ""))
+            got = subprocess.run(["git", "-C", str(self.tmp / "jarvis"), "rev-list", "--count", "HEAD"],
+                                 capture_output=True, text=True).stdout.strip()
+            self.assertEqual(got, commits)
+            self.assertNotIn("extraheader", self.text("jarvis/.git/config"))
 
     def plan(self, repo, **env):
         (self.tmp / "out.txt").write_text("", encoding="utf-8")
