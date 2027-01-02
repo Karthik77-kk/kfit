@@ -5,12 +5,12 @@ name: Private PR Quality Gate (JARVIS)
 # JARVIS repo needs zero Actions minutes:
 #
 #   1. discover  – ask JARVIS which open PR heads have no verdict yet
-#   2. verify    – run the quality gate on each and report the commit status
-#                  "Verify (analyze + test)" back to the private PR. A head
-#                  that only took in main re-runs Python/rules/guards, but
-#                  skips Flutter and the native self-test when its
-#                  apps/mobile/ tree matches one they passed on (main's
-#                  service/scripts/gate_plan.py, JARVIS record 0370)
+#   2. verify    – run every check of each head side by side on separate machines
+#                  (jarvis-verify.yml, JARVIS record 0622) and report the commit
+#                  status "Verify (analyze + test)" back to the private PR. The app's
+#                  checks are left out when everything they read is identical to a
+#                  version they passed on (main's service/scripts/gate_plan.py,
+#                  record 0370)
 #   3. merge     – squash-merge green PRs, update PRs that are behind main
 #                  (strict protection), fix green PRs whose only conflicts
 #                  are documentation (main's service/doc_conflicts.py,
@@ -29,6 +29,10 @@ name: Private PR Quality Gate (JARVIS)
 # checked out onto the runner only (never pushed here). Check output goes to
 # files; the public log shows pass/fail per step, and failure details are
 # posted as a comment on the PRIVATE pull request instead.
+#
+# Trial: started by hand from another branch (gh workflow run ... --ref my-branch), this
+# runs that branch's checks on a PR or a commit, but reports nothing to the private repo
+# and merges nothing. That is how to try a change to the checks before it is on main.
 #
 # JARVIS_REPO_TOKEN (fine-grained, JARVIS only) needs:
 #   Contents: read & write   (checkout, merge, update-branch)
@@ -49,6 +53,13 @@ on:
         description: "Re-run even if this PR's head is green or being checked"
         type: boolean
         default: false
+      sha:
+        description: "Trial only (from another branch): check this commit instead of a PR"
+        required: false
+      everything:
+        description: "Trial only (from another branch): leave no check out"
+        type: boolean
+        default: false
   repository_dispatch:
     types: [private-pr-quality-jarvis, jarvis-pr-gate]
 
@@ -58,7 +69,8 @@ concurrency:
   # per queue, and a newer request for the same PR replaces it: harmless, the
   # newer run checks the same head. Not cancel-in-progress: a running check is
   # never thrown away.
-  group: private-pr-gate-jarvis-${{ github.event.client_payload.pr || github.event.inputs.pr || 'all' }}
+  # A trial never waits for, or takes the place of, a real check.
+  group: private-pr-gate-jarvis-${{ github.ref != 'refs/heads/main' && format('trial-{0}-', github.run_id) || '' }}${{ github.event.client_payload.pr || github.event.inputs.pr || 'all' }}
   cancel-in-progress: false
 
 # Least privilege: only the merge job (which never runs PR code) may start workflows.
@@ -70,10 +82,9 @@ env:
   # Must match the required status check on JARVIS/main exactly.
   CONTEXT: Verify (analyze + test)
   # A "pending" verdict older than this is treated as abandoned and re-run.
-  # Must exceed the verify job timeout (55) plus matrix queueing, or a long
-  # verify is duplicated while still running and verdicts race.
+  # Must exceed the longest check (plan 5 + native 35 + verdict 10) plus queueing,
+  # or a long check is duplicated while still running and verdicts race.
   STALE_PENDING_MINUTES: "65"
-  GATE_MARKER: "<!-- jarvis-public-gate -->"
 
 jobs:
   discover:
@@ -94,11 +105,30 @@ jobs:
           KFIT_TOKEN: ${{ github.token }}
           ONLY: ${{ github.event.inputs.pr || github.event.client_payload.pr || '' }}
           FORCE: ${{ github.event.inputs.force || github.event.client_payload.force || '' }}
+          TRIAL: ${{ github.ref != 'refs/heads/main' }}
+          TRIAL_SHA: ${{ github.event.inputs.sha || '' }}
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
             echo "::error::JARVIS_REPO_TOKEN is not set on this repo."
             exit 1
+          fi
+
+          if [ "$TRIAL" = "true" ]; then
+            # One PR or one commit, whatever its state; nothing is claimed.
+            if [[ "$TRIAL_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              BASE=$(gh api "repos/$PRIVATE_REPO/compare/main...$TRIAL_SHA" --jq .merge_base_commit.sha)
+              SELECTED=$(jq -cn --arg s "$TRIAL_SHA" --arg b "$BASE" '[{pr:0, sha:$s, base:$b}]')
+            elif [ -n "$ONLY" ]; then
+              SELECTED=$(gh pr view "$ONLY" --repo "$PRIVATE_REPO" --json number,headRefOid,baseRefOid \
+                           | jq -c '[{pr:.number, sha:.headRefOid, base:.baseRefOid}]')
+            else
+              echo "::error::A trial needs a PR number or a full commit id."; exit 1
+            fi
+            echo "Trial of this branch's checks: nothing is reported or merged."
+            echo "matrix=$(echo "$SELECTED" | jq -c '{include: .}')" >> "$GITHUB_OUTPUT"
+            echo "any=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
           PRS=$(gh pr list --repo "$PRIVATE_REPO" --state open --base main \
@@ -181,498 +211,33 @@ jobs:
           echo "any=$([ "$COUNT" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   verify:
-    name: Verify (analyze + test)
+    name: Verify PR ${{ matrix.pr }}
     needs: discover
     if: needs.discover.outputs.any == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 55
     strategy:
       fail-fast: false
-      # Each job is its own VM; four at once keeps a 'run everything' poll from queueing a
-      # claimed head past the 45-minute stale mark (record 0370).
+      # Each PR takes up to 13 machines and the account has 20: a second big PR waits for
+      # machines, not for a slot here (record 0622).
       max-parallel: 4
       matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
-    steps:
-      - name: Mark the PR as running
-        env:
-          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
-        run: |
-          gh api -X POST "repos/$PRIVATE_REPO/statuses/${{ matrix.sha }}" \
-            -f state=pending -f context="$CONTEXT" \
-            -f description="Running on the public kfit runner" \
-            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
-
-      - name: Check out the private source (runner only)
-        uses: actions/checkout@v4
-        with:
-          repository: Karthik77-kk/JARVIS
-          ref: ${{ matrix.sha }}
-          token: ${{ secrets.JARVIS_REPO_TOKEN }}
-          path: jarvis
-          fetch-depth: 0
-          # The PR's own code runs below; it must not find a token in .git/config.
-          persist-credentials: false
-
-      # Record 0367: a head that only took in main (update-branch, a rebase, the merge
-      # job's documentation fix) keeps the Flutter / native self-test results of a tree
-      # they passed on when its apps/mobile/ is identical to it. The planner is MAIN's
-      # copy, run in isolated mode without the token: a PR cannot plan its own way
-      # around the gate. Any doubt means a full check.
-      - name: Plan the check
-        id: plan
-        working-directory: jarvis
-        env:
-          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
-          HEAD_SHA: ${{ matrix.sha }}
-          PR_NUMBER: ${{ matrix.pr }}
-        run: |
-          set -uo pipefail
-          full() {
-            printf 'mode=full\nrun_flutter=true\nrun_native=true\nreason=%s\n' "$1" >> "$GITHUB_OUTPUT"
-            echo "Full check: $1"
-          }
-          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          gitauth() { git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" "$@"; }
-          if ! gitauth fetch -q origin +refs/heads/main:refs/remotes/origin/main; then
-            full "main could not be fetched"; exit 0
-          fi
-          if ! git show origin/main:service/scripts/gate_plan.py > "$RUNNER_TEMP/gate_plan.py" 2>/dev/null; then
-            full "main has no gate_plan.py yet"; exit 0
-          fi
-          verdict() {
-            gh api "repos/$PRIVATE_REPO/commits/$1/status" \
-              --jq '[.statuses[] | select(.context == env.CONTEXT)] | first | .state // "none"' 2>/dev/null || echo none
-          }
-          # Earlier commits of this PR that may carry a green verdict: the head's first
-          # parents, and the commit before the force-push that made this head (a rebase
-          # keeps no parent link to it).
-          CANDIDATES=$(git rev-list --first-parent --skip=1 --max-count=5 "$HEAD_SHA" 2>/dev/null || true)
-          BEFORE=$(gh api graphql -F pr="$PR_NUMBER" -f owner="${PRIVATE_REPO%/*}" -f name="${PRIVATE_REPO#*/}" -f query='
-            query($owner: String!, $name: String!, $pr: Int!) {
-              repository(owner: $owner, name: $name) { pullRequest(number: $pr) {
-                timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT], last: 1) { nodes {
-                  ... on HeadRefForcePushedEvent { beforeCommit { oid } afterCommit { oid } } } } } } }' \
-            --jq '.data.repository.pullRequest.timelineItems.nodes[0] // {} | select(.afterCommit.oid == env.HEAD_SHA) | .beforeCommit.oid // empty' \
-            2>/dev/null || true)
-          GREENS=()
-          for c in $BEFORE $CANDIDATES; do
-            [ "$(verdict "$c")" = "success" ] || continue
-            git cat-file -e "$c^{commit}" 2>/dev/null || gitauth fetch -q origin "$c" 2>/dev/null || continue
-            GREENS+=(--green "$c")
-          done
-          if ! env -u GH_TOKEN python3 -I "$RUNNER_TEMP/gate_plan.py" --repo-dir . --head "$HEAD_SHA" \
-                 --main-ref origin/main "${GREENS[@]}" > "$RUNNER_TEMP/plan.txt"; then
-            full "the planner failed"; exit 0
-          fi
-          cat "$RUNNER_TEMP/plan.txt" | tee -a "$GITHUB_OUTPUT"
-
-      # Native code, assets or the voice path changed: run the real app on an Android emulator and ask
-      # its native side to load and run the wake-word models (item 14; three releases shipped with the
-      # model failing to load on the phone while every unit test passed).
-      - name: Did native or voice code change?
-        id: native
-        working-directory: jarvis
-        run: |
-          if git diff --name-only "${{ matrix.base }}...${{ matrix.sha }}" -- \
-               apps/mobile/android apps/mobile/assets/wakeword apps/mobile/integration_test apps/mobile/pubspec.yaml \
-               apps/mobile/lib/services/wake_word_service.dart apps/mobile/lib/services/live_audio.dart \
-               apps/mobile/lib/services/gemini_live_service.dart | grep -q .; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Prepare quiet check runner
-        run: |
-          mkdir -p "$RUNNER_TEMP/gate"
-          cat > "$RUNNER_TEMP/gate/check.sh" <<'EOF'
-          # usage: check "<name>" <command...>   (run from the JARVIS checkout)
-          # Output goes to a private log file; the public log only says pass/fail.
-          redact() { sed -e "s#$GITHUB_WORKSPACE#<workspace>#g" -e "s#$RUNNER_TEMP#<tmp>#g"; }
-          # What failed, wherever it sits in the log. A Flutter run prints a failing test as a
-          # "::group::❌ <test> (failed)" block (error and stack) long before its last lines, so
-          # a tail alone never named it, for the owner or for the daemon's fix round, which reads
-          # this comment. Analyzer errors and warnings can likewise scroll above the tail.
-          # No output for anything else (pytest's FAILED summary is already at the end).
-          failed_parts() {
-            awk '
-              function flush(   i) {
-                out[++no] = title
-                if (nb <= 50) { for (i = 1; i <= nb; i++) out[++no] = b[i] }
-                else {
-                  for (i = 1; i <= 5; i++) out[++no] = b[i]
-                  out[++no] = "[... " (nb - 50) " lines cut ...]"
-                  for (i = nb - 44; i <= nb; i++) out[++no] = b[i]
-                }
-                inb = 0; nb = 0
-              }
-              /^::group::❌/ { if (inb) flush(); inb = 1; nb = 0; title = substr($0, 10); names[++nn] = title; next }
-              inb && /^::endgroup::/ { flush(); next }
-              inb { b[++nb] = $0; next }
-              /^❌ / { names[++nn] = $0; next }
-              /^ *(error|warning) (•|-) / { an[++na] = $0 }
-              END {
-                if (inb) flush()
-                if (nn) {
-                  print "Failing tests (" nn "):"
-                  for (i = 1; i <= nn && i <= 40; i++) print "  " names[i]
-                  if (nn > 40) print "  [... " (nn - 40) " more]"
-                }
-                if (no) {
-                  print ""
-                  for (i = 1; i <= no && i <= 120; i++) print out[i]
-                  if (no > 120) print "[... more failure output cut]"
-                }
-                if (na) {
-                  if (nn) print ""
-                  print "Analyzer errors and warnings (" na "):"
-                  for (i = 1; i <= na && i <= 40; i++) print an[i]
-                  if (na > 40) print "[... " (na - 40) " more]"
-                }
-              }' "$1"
-          }
-          check() {
-            local name="$1"; shift
-            local slug; slug=$(echo "$name" | tr -c 'A-Za-z0-9' '_')
-            local log="$RUNNER_TEMP/gate/${slug}.log"
-            if "$@" >"$log" 2>&1; then
-              echo "✅ $name"
-            else
-              local rc=$?
-              echo "❌ $name (exit $rc) — details posted on the private PR"
-              local parts; parts=$(failed_parts "$log" | redact)
-              {
-                echo "### ❌ $name (exit $rc)"
-                if [ -n "$parts" ]; then
-                  echo '```'
-                  printf '%s\n' "$parts"
-                  echo '```'
-                  echo "Last lines of the output:"
-                  echo '```'
-                  tail -n 40 "$log" | redact
-                  echo '```'
-                else
-                  echo '```'
-                  tail -n 120 "$log" | redact
-                  echo '```'
-                fi
-              } >> "$RUNNER_TEMP/gate/failures.md"
-              return $rc
-            fi
-          }
-          EOF
-
-      - name: Guards (secrets, keystore, reality)
-        working-directory: jarvis
-        env:
-          BASE_SHA: ${{ matrix.base }}
-          HEAD_SHA: ${{ matrix.sha }}
-        run: |
-          . "$RUNNER_TEMP/gate/check.sh"
-          PATTERN='hf_[A-Za-z0-9]{30}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
-          # Each guard collects its hits into a variable first, so the result never
-          # depends on pipefail or on grep's exit code for folders that don't exist.
-          existing_dirs() { for d in "$@"; do [ -d "$d" ] && echo "$d"; done; }
-          secret_scan() {
-            local dirs hits
-            dirs=$(existing_dirs core apps android .github service)
-            [ -z "$dirs" ] && return 0
-            # shellcheck disable=SC2086
-            # Line-level, so a line marked "gate-allow-token" (test fixtures) is exempt
-            # without exempting the whole file. Only file:line is printed, never the value.
-            hits=$(grep -rEn "$PATTERN" $dirs 2>/dev/null \
-                     | grep -v -e 'google-services.json' -e 'firebase_options.dart' -e 'gate-allow-token' \
-                     | cut -d: -f1,2 || true)
-            [ -z "$hits" ] && return 0
-            echo "Possible hardcoded credentials at:"; echo "$hits"; return 1
-          }
-          keystore_guard() {
-            local hits
-            hits=$(git ls-files | grep -E '\.(jks|keystore|p12|pfx)$' || true)
-            [ -z "$hits" ] && return 0
-            echo "Keystore files are tracked:"; echo "$hits"; return 1
-          }
-          reality_gate() {
-            local dirs hits
-            dirs=$(existing_dirs apps/mobile/lib core/src)
-            [ -z "$dirs" ] && return 0
-            # shellcheck disable=SC2086
-            hits=$(grep -rEl 'sample-token|Simulated Verification|active-session-token|authenticated-user@gmail\.com|mockStateStore|Simulate action execution' \
-                     $dirs 2>/dev/null || true)
-            [ -z "$hits" ] && return 0
-            echo "Fake production simulation strings in:"; echo "$hits"; return 1
-          }
-          handoff_guard() {
-            # .jarvis/ holds a task's local hand-off notes (summary.md, plan.md): gitignored and
-            # never committed; the write-up goes in the PR body (record 0371). A commit built
-            # through the GitHub API ignores .gitignore: #504 added .jarvis/summary.md back to
-            # main that way, and then every PR that edits the note conflicts with every other.
-            # Only a note this PR ADDS fails. An older PR that edits the copy it inherited is
-            # cleaned up when main is merged into it (the doc-conflict fix drops ignored notes).
-            local hits
-            hits=$(git diff --name-only --diff-filter=A "$BASE_SHA...$HEAD_SHA" -- .jarvis/ || true)
-            [ -z "$hits" ] && return 0
-            echo "This PR adds hand-off notes, which stay out of git (record 0371):"; echo "$hits"
-            echo "Remove them from the branch (git rm --cached <file>), or leave .jarvis/ out of an API commit."
-            echo "The write-up belongs in the PR description; the daemon also keeps docs/summaries/<task id>.md."
-            return 1
-          }
-          rc=0
-          check "Secret scan" secret_scan || rc=1
-          check "Keystore guard" keystore_guard || rc=1
-          check "Reality gate" reality_gate || rc=1
-          check "Hand-off notes stay out of git" handoff_guard || rc=1
-          exit $rc
-
-      - name: Setup Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      # Phase 3 PR B: the PR's stamped Brain-Impact declaration is re-validated
-      # against its diff and the brain it leaves behind (service/brain_check.py,
-      # landed with the brain wiring). A mismatch fails Verify, and the checker's
-      # output flows into the failure comment on the private PR like every check.
-      - name: Repo brain declaration
-        working-directory: jarvis
-        env:
-          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
-        run: |
-          . "$RUNNER_TEMP/gate/check.sh"
-          brain_check_step() {
-            # brain_check.py diffs against origin/main and reads base files at the
-            # merge base. The checkout above is a detached head with credentials
-            # stripped (persist-credentials: false), so fetch main explicitly; the
-            # token travels in a per-command header only — nothing is written to
-            # .git/config, where the PR's own code could find it.
-            local auth
-            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" \
-              fetch -q origin +refs/heads/main:refs/remotes/origin/main || return 1
-            # Checker from main, never the PR's copy: a PR must not weaken
-            # its own brain check (the kfit gate already does this).
-            mkdir -p /tmp/brain-main/scripts
-            git show origin/main:service/scripts/check_brain.py > /tmp/brain-main/scripts/check_brain.py || return 1
-            git show origin/main:service/brain_check.py > /tmp/brain-main/brain_check.py || return 1
-            python3 /tmp/brain-main/scripts/check_brain.py --pr "${{ matrix.pr }}" --repo-dir .
-          }
-          check "Repo brain declaration" brain_check_step
-
-      - name: Python service (3.12)
-        working-directory: jarvis
-        run: |
-          . "$RUNNER_TEMP/gate/check.sh"
-          check "pip install (3.12)" python -m pip install -q -r service/requirements.txt pytest-cov diff-cover
-          rc=0
-          check "ruff" ruff check service || rc=1
-          check "pytest (3.12)" python -m pytest service/tests -q -p no:cacheprovider \
-            --cov=service --cov-report="xml:$RUNNER_TEMP/gate/py-coverage.xml" || rc=1
-          # New and changed lines need tests (item 16 of the 2026-11-19 review). Tests themselves
-          # are not counted. A PR without Python changes passes.
-          if [ -s "$RUNNER_TEMP/gate/py-coverage.xml" ]; then
-            check "changed Python lines covered (>= 60 %)" diff-cover "$RUNNER_TEMP/gate/py-coverage.xml" \
-              --compare-branch="${{ matrix.base }}" --exclude "service/tests/*" --fail-under=60 || rc=1
-          fi
-          check "daemon smoke test (3.12)" python service/daemon.py --smoke-test || rc=1
-          exit $rc
-
-      - name: Setup Python 3.14
-        id: py314
-        uses: actions/setup-python@v5
-        continue-on-error: true
-        with:
-          python-version: '3.14'
-          allow-prereleases: true
-
-      - name: Python service (3.14, the laptop's version)
-        if: steps.py314.outcome == 'success'
-        working-directory: jarvis
-        run: |
-          . "$RUNNER_TEMP/gate/check.sh"
-          check "pip install (3.14)" python -m pip install -q -r service/requirements.txt diff-cover
-          rc=0
-          check "pytest (3.14)" python -m pytest service/tests -q -p no:cacheprovider || rc=1
-          check "daemon smoke test (3.14)" python service/daemon.py --smoke-test || rc=1
-          exit $rc
-
-      - name: Did core/ change?
-        id: core
-        working-directory: jarvis
-        run: |
-          if git diff --name-only "${{ matrix.base }}...${{ matrix.sha }}" -- core/ | grep -q .; then
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Setup Node.js 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Setup Java (Firestore emulator)
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '21'
-
-      - name: Core + Firestore rules tests
-        working-directory: jarvis
-        run: |
-          . "$RUNNER_TEMP/gate/check.sh"
-          check "npm install (core)" npm --prefix core install --no-audit --no-fund
-          rc=0
-          if [ "${{ steps.core.outputs.changed }}" = "true" ]; then
-            check "core tests" npm --prefix core test || rc=1
-          else
-            echo "⏭️ core tests (core/ unchanged)"
-          fi
-          check "install firebase-tools" npm install -g firebase-tools@15.40.0
-          check "Firestore rules tests" firebase emulators:exec --only firestore "npm --prefix core run test:rules" || rc=1
-          # The daemon's chat listener, tools, queue and verification against a real Firestore, with
-          # the phone app's writes simulated (service/tests/e2e).
-          if [ -d service/tests/e2e ]; then
-            check "Firestore end-to-end (daemon + app writes)" firebase emulators:exec --only firestore \
-              --project demo-jarvis "python -m pytest service/tests/e2e -q -p no:cacheprovider" || rc=1
-          fi
-          exit $rc
-
-      - name: Setup Flutter
-        # The plan only ever skips on an explicit 'false': a plan that wrote nothing runs everything.
-        if: steps.plan.outputs.run_flutter != 'false' || (steps.native.outputs.changed == 'true' && steps.plan.outputs.run_native != 'false')
-        uses: subosito/flutter-action@v2
-        with:
-          # Pinned: floating 'stable' moved to Flutter 3.50, whose Gradle plugin needs AGP 9
-          # (NoSuchMethodError ApplicationExtension.getDefaultConfig() against the app's AGP 8.9.1),
-          # so every JARVIS release build failed. Same version as the dev laptop and the KFit gate;
-          # bump it here together with AGP in apps/mobile/android.
-          flutter-version: '3.44.0'
-          channel: 'stable'
-          cache: true
-
-      - name: Flutter app
-        if: steps.plan.outputs.run_flutter != 'false'
-        working-directory: jarvis/apps/mobile
-        run: |
-          . "$RUNNER_TEMP/gate/check.sh"
-          check "flutter pub get" flutter pub get
-          rc=0
-          check "flutter analyze" flutter analyze --no-fatal-infos || rc=1
-          export JARVIS_SCREENSHOT_DIR="$RUNNER_TEMP/gate/screenshots"
-          check "flutter test" flutter test --coverage || rc=1
-          if [ -s coverage/lcov.info ]; then
-            sed 's#^SF:#SF:apps/mobile/#' coverage/lcov.info > "$RUNNER_TEMP/gate/dart-lcov.info"
-            ( cd ../.. && check "changed Dart lines covered (>= 40 %)" python -m diff_cover.diff_cover_tool \
-                "$RUNNER_TEMP/gate/dart-lcov.info" --compare-branch="${{ matrix.base }}" \
-                --exclude "apps/mobile/test/*" "apps/mobile/integration_test/*" "*.g.dart" --fail-under=40 ) || rc=1
-          fi
-          exit $rc
-
-      - name: Setup Java 17 (Android build)
-        if: steps.native.outputs.changed == 'true' && steps.plan.outputs.run_native != 'false'
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Enable KVM
-        if: steps.native.outputs.changed == 'true' && steps.plan.outputs.run_native != 'false'
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-
-      - name: Native self-test on an Android emulator
-        if: steps.native.outputs.changed == 'true' && steps.plan.outputs.run_native != 'false'
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          target: google_apis
-          arch: x86_64
-          disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: bash -c '. "$RUNNER_TEMP/gate/check.sh"; cd jarvis/apps/mobile && check "Native self-test (emulator)" flutter test integration_test/native_selftest_test.dart -d emulator-5554 || { sleep 30; check "Native self-test (emulator, retry after a download failure)" flutter test integration_test/native_selftest_test.dart -d emulator-5554; }'
-
-      # The screenshots the widget tests rendered go to a private branch of the JARVIS repo and are
-      # linked on the PR (this repo is public: they are never uploaded here). PNG files only.
-      - name: Publish screenshots to the private PR
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
-        run: |
-          shots="$RUNNER_TEMP/gate/screenshots"
-          [ -d "$shots" ] || exit 0
-          ls "$shots"/*.png >/dev/null 2>&1 || exit 0
-          branch="gate-shots/pr-${{ matrix.pr }}"
-          folder="${{ matrix.sha }}"
-          gh api -X POST "repos/$PRIVATE_REPO/git/refs" -f ref="refs/heads/$branch" -f sha="${{ matrix.sha }}" \
-            >/dev/null 2>&1 || true
-          links=""
-          count=0
-          for f in "$shots"/*.png; do
-            name=$(basename "$f")
-            name=${name//[^A-Za-z0-9._-]/_}
-            [ "$(stat -c %s "$f")" -le 2000000 ] || continue
-            count=$((count + 1)); [ "$count" -le 12 ] || break
-            base64 -w0 "$f" > "$RUNNER_TEMP/gate/shot.b64"
-            jq -n --arg msg "gate screenshot $name" --arg branch "$branch" --rawfile content "$RUNNER_TEMP/gate/shot.b64" \
-              '{message: $msg, branch: $branch, content: $content}' > "$RUNNER_TEMP/gate/shot.json"
-            if gh api -X PUT "repos/$PRIVATE_REPO/contents/gate-shots/$folder/$name" --input "$RUNNER_TEMP/gate/shot.json" >/dev/null 2>&1; then
-              links="$links"$'\n'"- [$name](https://github.com/$PRIVATE_REPO/blob/$branch/gate-shots/$folder/$name)"
-            fi
-          done
-          [ -n "$links" ] || exit 0
-          printf '%s\n**Screenshots** rendered by the widget tests for `%s` (layout at a 392 dp phone, real font):%s\n' \
-            "<!-- jarvis-gate-screenshots -->" "${{ matrix.sha }}" "$links" > "$RUNNER_TEMP/gate/shots.md"
-          gh pr comment "${{ matrix.pr }}" --repo "$PRIVATE_REPO" --body-file "$RUNNER_TEMP/gate/shots.md" >/dev/null \
-            || echo "::warning::Could not link the screenshots on the private PR."
-
-      # always(): a failed or cancelled run must still report, or the PR waits on
-      # "pending" until the stale timeout.
-      - name: Report the verdict to the private PR
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
-          RESULT: ${{ job.status }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          MODE: ${{ steps.plan.outputs.mode }}
-          REASON: ${{ steps.plan.outputs.reason }}
-        run: |
-          OK_DESC="Passed on the public kfit runner"
-          if [ "$MODE" = "recheck" ]; then
-            # Say which results were kept, so a reader can tell this from a full run (record 0370).
-            OK_DESC="Passed; ${REASON:-earlier results kept}"
-            [ "${#OK_DESC}" -le 139 ] || OK_DESC="${OK_DESC:0:136}..."
-          fi
-          case "$RESULT" in
-            success)   STATE=success; DESC="$OK_DESC" ;;
-            cancelled) STATE=error;   DESC="Cancelled" ;;
-            *)         STATE=failure; DESC="Failed — details in a comment on this PR" ;;
-          esac
-          gh api -X POST "repos/$PRIVATE_REPO/statuses/${{ matrix.sha }}" \
-            -f state="$STATE" -f context="$CONTEXT" -f description="$DESC" \
-            -f target_url="$RUN_URL" >/dev/null
-          echo "Reported $STATE for ${{ matrix.sha }} on PR #${{ matrix.pr }}."
-
-          if [ "$STATE" != "success" ]; then
-            {
-              echo "$GATE_MARKER"
-              echo "**Quality gate failed** for \`${{ matrix.sha }}\` ([run]($RUN_URL))."
-              echo
-              if [ -s "$RUNNER_TEMP/gate/failures.md" ]; then
-                cat "$RUNNER_TEMP/gate/failures.md"
-              else
-                echo "No check output was captured (the run was $RESULT before a check finished)."
-              fi
-            } | head -c 60000 > "$RUNNER_TEMP/gate/comment.md"
-            gh pr comment "${{ matrix.pr }}" --repo "$PRIVATE_REPO" --body-file "$RUNNER_TEMP/gate/comment.md" >/dev/null \
-              || echo "::warning::Could not comment on the private PR."
-          fi
+    uses: ./.github/workflows/jarvis-verify.yml
+    with:
+      pr: ${{ matrix.pr }}
+      sha: ${{ matrix.sha }}
+      base: ${{ matrix.base }}
+      # Must match the required status check on JARVIS/main exactly (env.CONTEXT, which
+      # cannot be used here).
+      context: Verify (analyze + test)
+      everything: ${{ github.ref != 'refs/heads/main' && github.event.inputs.everything == 'true' }}
+      report: ${{ github.ref == 'refs/heads/main' }}
+    secrets:
+      JARVIS_REPO_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
 
   merge:
     name: Merge green JARVIS PRs
     needs: [discover, verify]
-    # Runs after verify, and also on polls where nothing needed gating.
-    if: always() && needs.discover.result == 'success'
+    # Runs after verify, and also on polls where nothing needed gating. Never on a trial.
+    if: always() && needs.discover.result == 'success' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # Checks run in parallel (one queue per PR), merges never do: one merge job at a time
     # across every run, so two runs cannot both merge or both update the same PR. A newer

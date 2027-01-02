@@ -1,0 +1,484 @@
+name: JARVIS checks for one commit
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Every check of one JARVIS commit, side by side on separate machines, and one
+# verdict. Called by private-pr-gate-jarvis.yml (pull requests) and by
+# private-main-full-check-jarvis.yml (main, every night).
+#
+#   plan ──┬─ app-analyze ─┐
+#          ├─ app-tests ×5 ┤
+#          └─ native ──────┤
+#   guards ────────────────┼─ verdict ─ status + details on the private PR
+#   python ×4 ─────────────┤
+#   rules ─────────────────┘
+#
+# They used to run one after another on one machine: 31 to 49 minutes, and a
+# failing Python test hid what Flutter had to say (JARVIS record 0622).
+#
+# The verdict is green only when every check is there and passed. A check that was
+# cancelled, never started or got lost is never green; only the plan may leave one
+# out, and it has to say so (scripts/jarvis_gate/verdict.py).
+#
+# Privacy: this repository is public, and so are its logs, artifacts and caches.
+#   - The private source is checked out onto the runner only.
+#   - The log says pass or fail for each check; the details go to the private PR.
+#   - Results travel between machines through the private repository
+#     (scripts/jarvis_gate/parcel.py). The artifacts here hold only an object id.
+#   - The one cache holds publicly downloaded Android libraries, and only the nightly
+#     run of main's own code may write it: a PR can neither read private build output
+#     from it nor leave something behind for the next check.
+# ─────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: "Pull request number, 0 for a commit without one"
+        type: number
+        required: true
+      sha:
+        type: string
+        required: true
+      base:
+        type: string
+        required: true
+      context:
+        description: "Name of the commit status"
+        type: string
+        required: true
+      everything:
+        description: "Leave nothing out"
+        type: boolean
+        default: false
+      report:
+        description: "Tell the private repository (false: a trial run)"
+        type: boolean
+        required: true
+    secrets:
+      JARVIS_REPO_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  PRIVATE_REPO: Karthik77-kk/JARVIS
+  CONTEXT: ${{ inputs.context }}
+  PR_NUMBER: ${{ inputs.pr }}
+  HEAD_SHA: ${{ inputs.sha }}
+  BASE_SHA: ${{ inputs.base }}
+  REPORT: ${{ inputs.report }}
+  EVERYTHING: ${{ inputs.everything }}
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+  SCRIPTS: ${{ github.workspace }}/tools/.github/scripts/jarvis_gate
+  # Pinned: floating 'stable' moved to Flutter 3.50, whose Gradle plugin needs AGP 9
+  # (NoSuchMethodError ApplicationExtension.getDefaultConfig() against the app's AGP 8.9.1),
+  # so every JARVIS release build failed. Same version as build_jarvis_apk.yml, the dev laptop
+  # and the KFit gate; bump it together with AGP in apps/mobile/android.
+  FLUTTER_VERSION: '3.44.0'
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      reason: ${{ steps.plan.outputs.reason }}
+      run_flutter: ${{ steps.plan.outputs.run_flutter }}
+      run_native: ${{ steps.plan.outputs.run_native }}
+    steps:
+      - name: Mark the commit as running
+        if: inputs.report
+        env:
+          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+        run: |
+          gh api -X POST "repos/$PRIVATE_REPO/statuses/$HEAD_SHA" -f state=pending -f context="$CONTEXT" \
+            -f description="Running on the public kfit runner" -f target_url="$RUN_URL" >/dev/null
+      - &tools
+        name: Get the check scripts
+        uses: actions/checkout@v7
+        with:
+          path: tools
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - &source_with_history
+        name: Check out the private source (runner only)
+        uses: actions/checkout@v7
+        with:
+          repository: Karthik77-kk/JARVIS
+          ref: ${{ inputs.sha }}
+          token: ${{ secrets.JARVIS_REPO_TOKEN }}
+          path: jarvis
+          fetch-depth: 0
+          # The PR's own code runs later; it must not find a token in .git/config.
+          persist-credentials: false
+      - name: Plan the checks
+        id: plan
+        working-directory: jarvis
+        env:
+          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+        run: bash "$SCRIPTS/plan.sh"
+
+  guards:
+    name: Guards
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *tools
+      - *source_with_history
+      - name: Guards (secrets, keystore, reality)
+        working-directory: jarvis
+        run: bash "$SCRIPTS/guards.sh"
+      - name: Setup Python 3.12
+        if: always()
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      # Phase 3 PR B: the PR's stamped Brain-Impact declaration is re-validated
+      # against its diff and the brain it leaves behind (service/brain_check.py,
+      # landed with the brain wiring). A mismatch fails Verify, and the checker's
+      # output flows into the failure comment on the private PR like every check.
+      - name: Repo brain declaration
+        if: always()
+        working-directory: jarvis
+        env:
+          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+        run: |
+          . "$SCRIPTS/check.sh"
+          brain_check_step() {
+            # brain_check.py diffs against origin/main and reads base files at the
+            # merge base. The checkout above is a detached head with credentials
+            # stripped (persist-credentials: false), so fetch main explicitly; the
+            # token travels in a per-command header only — nothing is written to
+            # .git/config, where the PR's own code could find it.
+            local auth
+            auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" \
+              fetch -q origin +refs/heads/main:refs/remotes/origin/main || return 1
+            # Checker from main, never the PR's copy: a PR must not weaken
+            # its own brain check (the kfit gate already does this).
+            mkdir -p /tmp/brain-main/scripts
+            git show origin/main:service/scripts/check_brain.py > /tmp/brain-main/scripts/check_brain.py || return 1
+            git show origin/main:service/brain_check.py > /tmp/brain-main/brain_check.py || return 1
+            if [ "$PR_NUMBER" = "0" ]; then
+              python3 /tmp/brain-main/brain_check.py .  # no PR, no declaration: the brain itself
+            else
+              python3 /tmp/brain-main/scripts/check_brain.py --pr "$PR_NUMBER" --repo-dir .
+            fi
+          }
+          check "Repo brain declaration" brain_check_step
+      - &pack
+        name: Pack the results for the verdict
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/gate"
+          python3 -I "$SCRIPTS/parcel.py" send "$RUNNER_TEMP/gate" "$RUNNER_TEMP/parcel-id"
+      - name: Hand over the results (an id only)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jarvis-${{ inputs.pr }}-guards
+          path: ${{ runner.temp }}/parcel-id
+          retention-days: 1
+          overwrite: true
+
+  python:
+    name: Python ${{ matrix.python }} (${{ matrix.share }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.14']  # 3.14 is the laptop's version
+        share: ['1/2', '2/2']
+    steps:
+      - *tools
+      - *source_with_history
+      - name: Setup Python ${{ matrix.python }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Python service
+        working-directory: jarvis
+        env:
+          PYTHON: ${{ matrix.python }}
+          SHARE: ${{ matrix.share }}
+        run: |
+          . "$SCRIPTS/check.sh"
+          check "pip install ($PYTHON)" python -m pip install -q -r service/requirements.txt
+          mapfile -t files < <(python3 -I "$SCRIPTS/split_tests.py" --root service --glob 'test_*.py' --share "$SHARE")
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::No test files in share $SHARE."; exit 1; }
+          echo "Share $SHARE: ${#files[@]} test files"
+          options=()
+          [ "$PYTHON" = "3.12" ] && options+=(--cov=service --cov-report="xml:$RUNNER_TEMP/gate/python-coverage.xml")
+          [ "$EVERYTHING" = "true" ] && options+=(--junitxml="$RUNNER_TEMP/gate/timings.xml")
+          rc=0
+          if [ "$PYTHON $SHARE" = "3.12 1/2" ]; then check "ruff" ruff check service || rc=1; fi
+          check "pytest ($PYTHON)" python -m pytest "${files[@]}" -q -p no:cacheprovider "${options[@]}" || rc=1
+          if [ "$SHARE" = "1/2" ]; then
+            check "daemon smoke test ($PYTHON)" python service/daemon.py --smoke-test || rc=1
+          fi
+          exit $rc
+      - *pack
+      - name: Hand over the results (an id only)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jarvis-${{ inputs.pr }}-python-${{ matrix.python }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/parcel-id
+          retention-days: 1
+          overwrite: true
+
+  rules:
+    name: Firestore rules and end-to-end
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *tools
+      - *source_with_history
+      - name: Setup Python 3.14
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Setup Java (Firestore emulator)
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+      - name: Core + Firestore rules tests
+        working-directory: jarvis
+        run: |
+          . "$SCRIPTS/check.sh"
+          check "pip install (3.14)" python -m pip install -q -r service/requirements.txt
+          check "npm install (core)" npm --prefix core install --no-audit --no-fund
+          rc=0
+          # core/ is frozen: its own tests run when it changed (and when git cannot tell).
+          if [ "$EVERYTHING" != "true" ] && files=$(git diff --name-only "$BASE_SHA...$HEAD_SHA" -- core/) && [ -z "$files" ]; then
+            echo "⏭️ core tests (core/ unchanged)"
+          else
+            check "core tests" npm --prefix core test || rc=1
+          fi
+          check "install firebase-tools" npm install -g firebase-tools@15.40.0
+          check "Firestore rules tests" firebase emulators:exec --only firestore "npm --prefix core run test:rules" || rc=1
+          # The daemon's chat listener, tools, queue and verification against a real Firestore, with
+          # the phone app's writes simulated (service/tests/e2e).
+          if [ -d service/tests/e2e ]; then
+            check "Firestore end-to-end (daemon + app writes)" firebase emulators:exec --only firestore \
+              --project demo-jarvis "python -m pytest service/tests/e2e -q -p no:cacheprovider" || rc=1
+          fi
+          exit $rc
+      - *pack
+      - name: Hand over the results (an id only)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jarvis-${{ inputs.pr }}-rules
+          path: ${{ runner.temp }}/parcel-id
+          retention-days: 1
+          overwrite: true
+
+  app-analyze:
+    name: App analysis
+    needs: plan
+    # Only an explicit 'false' leaves it out: a plan that wrote nothing runs everything.
+    if: needs.plan.outputs.run_flutter != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *tools
+      - &source
+        name: Check out the private source (runner only)
+        uses: actions/checkout@v7
+        with:
+          repository: Karthik77-kk/JARVIS
+          ref: ${{ inputs.sha }}
+          token: ${{ secrets.JARVIS_REPO_TOKEN }}
+          path: jarvis
+          persist-credentials: false
+      - &flutter
+        name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          cache: true
+      - name: Analyze the app
+        working-directory: jarvis/apps/mobile
+        run: |
+          . "$SCRIPTS/check.sh"
+          check "flutter pub get" flutter pub get
+          check "flutter analyze" flutter analyze --no-fatal-infos
+      - *pack
+      - name: Hand over the results (an id only)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jarvis-${{ inputs.pr }}-app-analyze
+          path: ${{ runner.temp }}/parcel-id
+          retention-days: 1
+          overwrite: true
+
+  app-tests:
+    name: App tests (${{ matrix.share }})
+    needs: plan
+    if: needs.plan.outputs.run_flutter != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        share: ['1/5', '2/5', '3/5', '4/5', '5/5']
+    steps:
+      - *tools
+      - *source
+      - *flutter
+      - name: Test the app
+        working-directory: jarvis/apps/mobile
+        env:
+          SHARE: ${{ matrix.share }}
+        run: |
+          . "$SCRIPTS/check.sh"
+          check "flutter pub get" flutter pub get
+          mapfile -t files < <(python3 -I "$SCRIPTS/split_tests.py" --root test --glob '*_test.dart' --share "$SHARE")
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::No test files in share $SHARE."; exit 1; }
+          echo "Share $SHARE: ${#files[@]} test files"
+          export JARVIS_SCREENSHOT_DIR="$RUNNER_TEMP/gate/screenshots"
+          options=(--coverage)
+          [ "$EVERYTHING" = "true" ] && options+=(--file-reporter "json:$RUNNER_TEMP/gate/timings.json")
+          check "flutter test" flutter test "${options[@]}" "${files[@]}"
+          # Paths from the repository's root, as git names them.
+          sed 's#^SF:#SF:apps/mobile/#' coverage/lcov.info > "$RUNNER_TEMP/gate/dart-coverage.info"
+      - *pack
+      - name: Hand over the results (an id only)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jarvis-${{ inputs.pr }}-app-tests-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/parcel-id
+          retention-days: 1
+          overwrite: true
+
+  native:
+    name: Native self-test on an Android emulator
+    needs: plan
+    if: needs.plan.outputs.run_native != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - *tools
+      - *source
+      - *flutter
+      - name: Setup Java 17 (Android build)
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      # Downloaded libraries only, never anything built from the private source: a public
+      # repository's caches can be read from a fork's pull request.
+      - name: Get the saved Android libraries
+        id: libraries
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: jarvis-android-libraries-${{ hashFiles('jarvis/apps/mobile/pubspec.lock', 'jarvis/apps/mobile/android/**/*.gradle*', 'jarvis/apps/mobile/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: jarvis-android-libraries-
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Native self-test on an Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: bash -c '. "$SCRIPTS/check.sh"; cd jarvis/apps/mobile && check "Native self-test (emulator)" flutter test integration_test/native_selftest_test.dart -d emulator-5554 || { sleep 30; check "Native self-test (emulator, retry after a download failure)" flutter test integration_test/native_selftest_test.dart -d emulator-5554; }'
+      # Main's own, already merged code only (the nightly run): what a PR's code left behind on
+      # its machine must never reach another check. (A trial's copy stays with its branch.)
+      - name: Save the Android libraries
+        if: inputs.everything && inputs.pr == 0 && steps.libraries.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: ${{ steps.libraries.outputs.cache-primary-key }}
+      - *pack
+      - name: Hand over the results (an id only)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: jarvis-${{ inputs.pr }}-native
+          path: ${{ runner.temp }}/parcel-id
+          retention-days: 1
+          overwrite: true
+
+  # Runs none of the PR's code, on a machine that never did. always(): a failed or cancelled
+  # run must still report, or the PR waits on "pending" until the stale timeout.
+  verdict:
+    name: Verdict
+    needs: [plan, guards, python, rules, app-analyze, app-tests, native]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *tools
+      - *source_with_history
+      - name: Find the checks' results
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: jarvis-${{ inputs.pr }}-*
+          path: ${{ runner.temp }}/ids
+      - name: Get the checks' results from the private repository
+        env:
+          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/ids" "$RUNNER_TEMP/parts"
+          python3 -I "$SCRIPTS/parcel.py" receive "$RUNNER_TEMP/ids" "$RUNNER_TEMP/parts"
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      # Only when the tests passed: half a test run says nothing about coverage.
+      - name: Coverage of the changed lines
+        id: coverage
+        if: needs.python.result == 'success' && (needs.app-tests.result == 'success' || needs.app-tests.result == 'skipped')
+        continue-on-error: true
+        working-directory: jarvis
+        run: |
+          python -m pip install -q diff-cover==12.1.3
+          bash "$SCRIPTS/coverage.sh" 2 "${{ needs.app-tests.result == 'success' && 5 || 0 }}"
+      - name: Work out the verdict
+        id: verdict
+        if: always()
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          COVERAGE: ${{ steps.coverage.outcome == 'success' && 'passed' || 'failed' }}
+        run: python3 -I "$SCRIPTS/verdict.py" --coverage "$COVERAGE" | tee -a "$GITHUB_OUTPUT"
+      - name: Report the verdict to the private repository
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+          STATE: ${{ steps.verdict.outputs.state }}
+          DESCRIPTION: ${{ steps.verdict.outputs.description }}
+          GATE_MARKER: "<!-- jarvis-public-gate -->"
+        run: bash "$SCRIPTS/report.sh"
+      # So the run itself reads red, as it always did for a failed check.
+      - name: The verdict is green
+        if: always()
+        env:
+          STATE: ${{ steps.verdict.outputs.state }}
+        run: '[ "$STATE" = "success" ]'

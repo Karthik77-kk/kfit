@@ -1,0 +1,79 @@
+name: Private main full check (JARVIS)
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The whole set of JARVIS checks on main, with nothing left out (JARVIS record 0622).
+#
+# A pull request leaves out the app's checks when nothing they read has changed. This
+# run is the safety net under that rule: it would show a mistake in the rule, a test
+# that fails by the date, or a main that was reached without the checks. It runs
+#   - every night, unless this exact commit passed before;
+#   - as soon as the checks themselves change here (a new Flutter version, say),
+#     because no pull request's comparison can see that.
+# It also refreshes the saved Android libraries, which only this run may write.
+#
+# The verdict is the commit status "Full check of main" on JARVIS's main; failure
+# details go on that commit, and JARVIS's own health check reads this workflow's runs.
+# ─────────────────────────────────────────────────────────────────────────────
+
+on:
+  schedule:
+    - cron: "41 21 * * *"  # 03:11 in India
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/jarvis-verify.yml
+      - .github/workflows/private-main-full-check-jarvis.yml
+      - .github/scripts/jarvis_gate/**
+
+concurrency:
+  group: private-main-full-check-jarvis
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  PRIVATE_REPO: Karthik77-kk/JARVIS
+  CONTEXT: Full check of main
+
+jobs:
+  find:
+    name: Find main
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.main.outputs.sha }}
+      needed: ${{ steps.main.outputs.needed }}
+    steps:
+      - name: Which commit is main, and did it pass already?
+        id: main
+        env:
+          GH_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+        run: |
+          set -euo pipefail
+          SHA=$(gh api "repos/$PRIVATE_REPO/git/ref/heads/main" --jq .object.sha)
+          STATE=$(gh api "repos/$PRIVATE_REPO/commits/$SHA/status" \
+                    --jq '[.statuses[] | select(.context == env.CONTEXT)] | first | .state // "none"')
+          NEEDED=true
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$STATE" = "success" ]; then
+            NEEDED=false
+            echo "${SHA:0:7} passed the full check already."
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "needed=$NEEDED" >> "$GITHUB_OUTPUT"
+
+  verify:
+    name: Full check
+    needs: find
+    if: needs.find.outputs.needed == 'true'
+    uses: ./.github/workflows/jarvis-verify.yml
+    with:
+      pr: 0
+      sha: ${{ needs.find.outputs.sha }}
+      base: ${{ needs.find.outputs.sha }}
+      context: Full check of main
+      everything: true
+      report: ${{ github.ref == 'refs/heads/main' }}
+    secrets:
+      JARVIS_REPO_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
