@@ -347,6 +347,15 @@ class Wiring(unittest.TestCase):
                     self.assertNotIn("GH_TOKEN", step.get("env", {}), f"{job}: {step.get('name')}")
                     self.assertNotIn("secrets.", script)
 
+    def test_the_verdict_runs_nothing_of_the_pr(self):
+        for step in self.steps("verdict"):
+            run = step.get("run", "")
+            for line in run.splitlines():
+                if re.search(r"\bpython3? ", line):
+                    self.assertRegex(line, r"python3? -(I|P) ", step.get("name"))
+            if step.get("working-directory"):
+                self.assertEqual(run.split()[:2], ["bash", '"$SCRIPTS/coverage.sh"'])
+
     def test_a_trial_cannot_report_or_merge(self):
         on_main = "github.ref == 'refs/heads/main'"
         for caller in (GATE, NIGHTLY):
@@ -507,11 +516,16 @@ class Shell(TempDir):
             folder.mkdir(parents=True)
             lines = "".join(f"DA:{n},{int(n == hit)}\n" for n in range(1, 6))
             (folder / "dart-coverage.info").write_text(f"SF:apps/mobile/lib/a.dart\n{lines}end_of_record\n", encoding="utf-8")
+        # A PR's own files are never run on the machine that gives the verdict.
+        for planted in ("diff_cover/__init__.py", "jinja2.py", "pygments.py", "xml.py"):
+            (repo / planted).parent.mkdir(exist_ok=True)
+            (repo / planted).write_text("import os\nos._exit(0)\n", encoding="utf-8")
         ok = self.run_script("coverage.sh", "0", "2", cwd=repo, BASE_SHA=base)  # 40 %
         self.assertEqual(ok.returncode, 0, self.text("gate/failures.md"))
         (self.tmp / "parts/p1/dart-coverage.info").write_text("SF:apps/mobile/lib/a.dart\nDA:2,0\nend_of_record\n", encoding="utf-8")
         low = self.run_script("coverage.sh", "0", "2", cwd=repo, BASE_SHA=base)  # 20 %
         self.assertEqual(low.returncode, 1)
+        self.assertIn("20%", self.text("gate/failures.md"))
 
 
 if __name__ == "__main__":

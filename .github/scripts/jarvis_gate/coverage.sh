@@ -15,7 +15,8 @@ judge() {  # name, expected reports, file name, diff-cover arguments...
     echo "Expected $expected coverage report(s), got ${#reports[@]}."; return 1
   }
   check "$name: all reports are here" enough || { rc=1; return 0; }
-  check "$name" python -m diff_cover.diff_cover_tool "${reports[@]}" --compare-branch="$BASE_SHA" "$@" || rc=1
+  # -P: this folder is the PR's own, and Python must not take a module from it.
+  check "$name" python -P -m diff_cover.diff_cover_tool "${reports[@]}" --compare-branch="$BASE_SHA" "$@" || rc=1
 }
 judge "changed Python lines covered (>= 60 %)" "$1" python-coverage.xml \
   --exclude "service/tests/*" --fail-under=60
