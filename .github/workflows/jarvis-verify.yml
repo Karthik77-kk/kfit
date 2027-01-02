@@ -396,6 +396,11 @@ jobs:
             ~/.gradle/wrapper
           key: jarvis-android-libraries-${{ hashFiles('jarvis/apps/mobile/pubspec.lock', 'jarvis/apps/mobile/android/**/*.gradle*', 'jarvis/apps/mobile/android/gradle/wrapper/gradle-wrapper.properties') }}
           restore-keys: jarvis-android-libraries-
+      # The app's plugins are some 25 Gradle projects; by default they are built one by one.
+      - name: Build several plugins at once
+        run: |
+          mkdir -p ~/.gradle
+          echo 'org.gradle.parallel=true' >> ~/.gradle/gradle.properties
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
