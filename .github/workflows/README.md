@@ -48,6 +48,9 @@ for the next poll, not broken.
 | `build_apk.yml` | Builds and publishes a release — **only on success**, so a broken build never ships and the last good artifact stays latest |
 | `nightly-backup.yml` | Writes to the backups repository |
 | `supabase-deploy.yml` | Deploys database migrations and functions |
+| `private-pr-gate-jarvis.yml` | Finds JARVIS pull requests that need checking, has each one checked by `jarvis-verify.yml`, reports back, merges the green ones and starts the release. Started from another branch it is a trial: it checks one PR or commit with that branch's checks, reports nothing and merges nothing |
+| `jarvis-verify.yml` | Every check of one JARVIS commit, side by side on separate machines, and one verdict that is green only when every check is there and passed. Logic and tests are in `.github/scripts/jarvis_gate/` and `.github/scripts/test_jarvis_gate.py` |
+| `private-main-full-check-jarvis.yml` | The same on JARVIS's main with nothing left out, every night and whenever these checks change |
 | `build_jarvis_apk.yml` | Builds and publishes JARVIS releases (`jarvis-v1.0.N`) to this repository, **never marked Latest** |
 | `ensure-kfit-latest.yml` | Keeps the repository's Latest release on a KFit release with `kfit.apk`, because the website's `/releases/latest/download/kfit.apk` link and KFit's background updater follow it. Runs after each JARVIS release and hourly; run it by hand (optionally as a dry run) to check or repair. Logic and tests are in `.github/scripts/` |
 | `cleanup-old-releases.yml` | Prunes superseded releases |

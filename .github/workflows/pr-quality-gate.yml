@@ -90,7 +90,10 @@ jobs:
       # they run when either the scripts or the workflows change.
       - name: Test CI helper scripts
         if: steps.changed.outputs.ci_scripts == 'true' || steps.changed.outputs.workflows == 'true'
-        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+        run: |
+          # The same coverage tool and version as jarvis-verify.yml: one test runs it for real.
+          python3 -m pip install -q --break-system-packages diff-cover==12.1.3
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
       - name: Setup Node.js for Website
         if: steps.changed.outputs.website == 'true'
