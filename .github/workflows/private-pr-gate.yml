@@ -26,6 +26,19 @@ name: Private PR Quality Gate
 #
 # repository_dispatch is kept as a fast path for when the quota resets and the
 # private side can afford a one-line dispatch job again.
+#
+# ── Which job checks a PR ───────────────────────────────────────────────────
+#   ai-fix/*       `verify` below: one machine, and a loop that lets the AI repair
+#                  its own fix, closes the PR when it cannot, and tells the owner
+#                  when it can.
+#   everything else `verify-side-by-side` (kfit-verify.yml): the same checks on
+#                  several machines at once.
+# To put every PR back on the one machine, without a change to the code:
+#   gh variable set KFIT_ONE_MACHINE --body true --repo Karthik77-kk/kfit
+#
+# Trial: started by hand from another branch (gh workflow run ... --ref my-branch), this
+# runs that branch's side-by-side checks on a PR or a commit, reports nothing to the
+# private repo and never starts the repair loop.
 
 on:
   schedule:
@@ -36,6 +49,9 @@ on:
     inputs:
       pr:
         description: "PR number to gate (blank = every open PR that needs it)"
+        required: false
+      sha:
+        description: "Trial only (from another branch): check this commit instead of a PR"
         required: false
   repository_dispatch:
     types: [private-pr-quality]
@@ -48,7 +64,8 @@ concurrency:
   # the previous queued one (2026-12-26: runs 51932986922 + 51933524835
   # cancelled while 51931566991 repaired PR #483). An explicit dispatch for a
   # PR now queues only behind runs for that same PR, never behind polls.
-  group: private-pr-gate-${{ github.event.inputs.pr || github.event.client_payload.pr || 'poll' }}
+  # A trial never waits for, or takes the place of, a real check.
+  group: private-pr-gate-${{ github.ref != 'refs/heads/main' && format('trial-{0}-', github.run_id) || '' }}${{ github.event.inputs.pr || github.event.client_payload.pr || 'poll' }}
   cancel-in-progress: false
 
 permissions:
@@ -71,6 +88,10 @@ jobs:
     outputs:
       matrix: ${{ steps.find.outputs.matrix }}
       any: ${{ steps.find.outputs.any }}
+      one_matrix: ${{ steps.find.outputs.one_matrix }}
+      one_any: ${{ steps.find.outputs.one_any }}
+      side_matrix: ${{ steps.find.outputs.side_matrix }}
+      side_any: ${{ steps.find.outputs.side_any }}
     steps:
       - name: Ask the private repo what needs running
         id: find
@@ -80,6 +101,9 @@ jobs:
           #   Pull requests: read      (list open PRs)
           #   Commit statuses: write   (report the result back)
           GH_TOKEN: ${{ secrets.KFIT_APP_TOKEN }}
+          ONE_MACHINE: ${{ vars.KFIT_ONE_MACHINE }}
+          TRIAL: ${{ github.ref != 'refs/heads/main' }}
+          TRIAL_SHA: ${{ github.event.inputs.sha }}
         run: |
           set -euo pipefail
           if [ -z "${GH_TOKEN:-}" ]; then
@@ -96,6 +120,25 @@ jobs:
           # full gate run for a PR already gated/running (2026-12-26).
           FORCE=0
           [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "$ONLY" ] && FORCE=1
+
+          if [ "$TRIAL" = "true" ]; then
+            # One PR or one commit, whatever its state.
+            if [[ "$TRIAL_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              BASE=$(gh api "repos/$PRIVATE_REPO/compare/main...$TRIAL_SHA" --jq .merge_base_commit.sha)
+              SIDE=$(jq -cn --arg s "$TRIAL_SHA" --arg b "$BASE" '{include: [{pr:0, sha:$s, base:$b}]}')
+            elif [ -n "$ONLY" ]; then
+              SIDE=$(gh pr view "$ONLY" --repo "$PRIVATE_REPO" --json number,headRefOid,baseRefOid \
+                       | jq -c '{include: [{pr:.number, sha:.headRefOid, base:.baseRefOid}]}')
+            else
+              echo "::error::A trial needs a PR number or a full commit id."; exit 1
+            fi
+            echo "Trial of this branch's checks: nothing is reported."
+            {
+              echo "any=false"; echo "one_any=false"; echo 'matrix={"include":[]}'; echo 'one_matrix={"include":[]}'
+              echo "side_any=true"; echo "side_matrix=$SIDE"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           PRS=$(gh pr list --repo "$PRIVATE_REPO" --state open --base main \
                   --json number,headRefOid,baseRefOid,headRefName,title,isDraft --limit 50)
@@ -172,11 +215,43 @@ jobs:
           echo "Selected $COUNT PR(s): $SELECTED"
           echo "matrix=$(echo "$SELECTED" | jq -c '{include: sort_by(.ref | startswith("ai-fix/"))}')" >> "$GITHUB_OUTPUT"
           echo "any=$([ "$COUNT" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          # The same PRs, by the job that checks them (see the top of this file).
+          ALL_ONE=$([ "${ONE_MACHINE:-}" = "true" ] && echo true || echo false)
+          ONE=$(echo "$SELECTED" | jq -c --argjson all "$ALL_ONE" \
+            '{include: [.[] | select($all or (.ref | startswith("ai-fix/")))] | sort_by(.ref | startswith("ai-fix/"))}')
+          SIDE=$(echo "$SELECTED" | jq -c --argjson all "$ALL_ONE" \
+            '{include: [.[] | select(($all or (.ref | startswith("ai-fix/"))) | not) | {pr, sha, base}]}')
+          {
+            echo "one_matrix=$ONE";   echo "one_any=$(echo "$ONE" | jq '.include | length > 0')"
+            echo "side_matrix=$SIDE"; echo "side_any=$(echo "$SIDE" | jq '.include | length > 0')"
+          } >> "$GITHUB_OUTPUT"
 
+  verify-side-by-side:
+    name: Verify PR ${{ matrix.pr }}
+    needs: discover
+    if: needs.discover.outputs.side_any == 'true'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      # Six machines each, of the account's 20.
+      max-parallel: 2
+      matrix: ${{ fromJson(needs.discover.outputs.side_matrix) }}
+    uses: ./.github/workflows/kfit-verify.yml
+    with:
+      pr: ${{ matrix.pr }}
+      sha: ${{ matrix.sha }}
+      base: ${{ matrix.base }}
+      report: ${{ github.ref == 'refs/heads/main' }}
+    secrets:
+      KFIT_APP_TOKEN: ${{ secrets.KFIT_APP_TOKEN }}
+      JARVIS_REPO_TOKEN: ${{ secrets.JARVIS_REPO_TOKEN }}
+
+  # The AI's own fixes (ai-fix/*), with the repair loop.
   verify:
     name: Verify PR
     needs: discover
-    if: needs.discover.outputs.any == 'true'
+    if: needs.discover.outputs.one_any == 'true'
     runs-on: ubuntu-latest
     # ai-fix branches run the self-healing loop below: up to MAX_REPAIRS=3
     # repairs, each revalidated by a full analyze+test pass (~11 min) plus
@@ -193,7 +268,7 @@ jobs:
       # One PR at a time. These are free minutes but not infinite runners, and
       # a serial queue keeps the log readable when several PRs land together.
       max-parallel: 2
-      matrix: ${{ fromJson(needs.discover.outputs.matrix) }}
+      matrix: ${{ fromJson(needs.discover.outputs.one_matrix) }}
     steps:
       - name: Mark the PR as running
         env:
@@ -490,6 +565,12 @@ jobs:
           sanitize_log() {
             local target_log="$1"
             if [ -f "$target_log" ]; then
+              # Which tests failed: the last lines of a long log often do not say.
+              if grep -qE '^(::group::)?❌ ' "$target_log"; then
+                echo "Failing tests:"
+                grep -E '^(::group::)?❌ ' "$target_log" | head -n 40 \
+                  | sed -E -e 's|^::group::||' -e 's|/home/runner/work/[^/]+/[^/]+/||g' -e 's|^|  |' || true
+              fi
               sed -E \
                 -e 's|/home/runner/work/[^/]+/[^/]+/||g' \
                 -e 's|ghp_[A-Za-z0-9]{36}|[REDACTED_GH_TOKEN]|g' \

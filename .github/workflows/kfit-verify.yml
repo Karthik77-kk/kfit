@@ -1,0 +1,443 @@
+name: KFit app checks for one commit
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Every check of one kfit-app pull request, side by side on separate machines, and
+# one verdict. Called by private-pr-gate.yml for every PR except the AI's own fixes
+# (ai-fix/*), which stay on that workflow's one-machine job with its repair loop.
+#
+#   guards ──┬─ analyze ──┐
+#            ├─ tests ×4 ─┼─ verdict ─ commit status, every failure in one log
+#            └─ android ──┘
+#
+# The checks are the same as on one machine, where they took 12 minutes, and 18 with
+# Android code. The guards go first and alone: they find a third of all failures and
+# answer within seconds.
+#
+# What others rely on, so it stays as it is:
+#   - Exactly one "pending" and one verdict per commit. Every commit status starts a
+#     workflow in kfit-app, which costs a minute of its quota.
+#   - success / failure / error, with "error" for cancelled or out of time: the poll
+#     in private-pr-gate.yml tries those again.
+#   - The verdict is the last job and fails when a check failed. JARVIS reads the
+#     failed jobs' log through the status's link and takes the end of it.
+#
+# Privacy: logs and artifacts of this repository are public. The machines hand over
+# what their own public log shows, and coverage as bare numbers (kfit_gate/gate.py).
+# No machine that runs the PR's code has a token while that code runs, and none gets
+# the release token or the Gemini key at all.
+# ─────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_call:
+    inputs:
+      pr:
+        description: "Pull request number, 0 for a trial of a commit without one"
+        type: number
+        required: true
+      sha:
+        type: string
+        required: true
+      base:
+        type: string
+        required: true
+      report:
+        description: "Tell the private repository (false: a trial run)"
+        type: boolean
+        required: true
+    secrets:
+      KFIT_APP_TOKEN:
+        required: true
+      JARVIS_REPO_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  PRIVATE_REPO: Karthik77-kk/kfit-app
+  # The required status check on kfit-app/main, exactly as in private-pr-gate.yml.
+  CONTEXT: Verify (analyze + test)
+
+jobs:
+  guards:
+    name: Guards
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changed.outputs.code }}
+      android: ${{ steps.changed.outputs.android }}
+    defaults:
+      run:
+        # Runs each step as usual and keeps what a failing one printed for the verdict.
+        shell: bash ../tools/.github/scripts/kfit_gate/captured.sh {0}
+        working-directory: app
+    steps:
+      - name: Mark the PR as running
+        if: inputs.report
+        shell: bash
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ secrets.KFIT_APP_TOKEN }}
+        run: |
+          gh api -X POST "repos/$PRIVATE_REPO/statuses/${{ inputs.sha }}" \
+            -f state=pending \
+            -f context="$CONTEXT" \
+            -f description="Running on the public runner" \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+      - &tools
+        name: Get the check scripts
+        uses: actions/checkout@v7
+        with:
+          path: tools
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: Check out the private source
+        uses: actions/checkout@v7
+        with:
+          repository: Karthik77-kk/kfit-app
+          ref: ${{ inputs.sha }}
+          path: app
+          token: ${{ secrets.KFIT_APP_TOKEN }}
+          fetch-depth: 0
+          # The token must not survive into the workspace: later steps run code from the PR.
+          persist-credentials: false
+
+      # The guards below are private-pr-gate.yml's, word for word; test_kfit_gate.py
+      # fails when one of the two copies changes alone.
+      - name: Detect changed paths
+        id: changed
+        run: |
+          FILES=$(git diff --name-only "${{ inputs.base }}" "${{ inputs.sha }}")
+          # Deliberately NOT echoed. Logs on a public repo are world-readable,
+          # and a file list is a map of a private codebase.
+          if echo "$FILES" | grep -qE '(\.dart$|^pubspec\.yaml$)'; then
+            echo "code=true"  >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$FILES" | grep -qE '(^android/|\.kt$|\.gradle|\.xml$)'; then
+            echo "android=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "android=false" >> "$GITHUB_OUTPUT"
+          fi
+          if echo "$FILES" | grep -qE '^tools/telemetry/'; then
+            echo "telemetry=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "telemetry=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "Changed files: $(echo "$FILES" | wc -l)"
+
+      # Phase 3B: the PR's stamped Brain-Impact declaration is re-validated
+      # against its diff and the brain it leaves behind (kfit-app brain, live
+      # since kfit-app PR #433; the checker lives in JARVIS,
+      # service/scripts/check_brain.py, generalised in JARVIS PR #363 to take
+      # --repo). A mismatch fails Verify. The JARVIS checkout supplies only
+      # the checker — the check runs in the kfit-app checkout, so a PR cannot
+      # weaken its own checker by editing the script it is checked with.
+      # Runs for docs-only PRs too: no `if:` gate, unlike the analyze/test steps.
+      - name: Check out the brain checker (JARVIS)
+        if: inputs.pr != 0  # a trial of a commit has no declaration to check
+        uses: actions/checkout@v7
+        with:
+          repository: Karthik77-kk/JARVIS
+          ref: main
+          path: app/jarvis
+          token: ${{ secrets.JARVIS_REPO_TOKEN }}
+          persist-credentials: false
+          # Only the script is needed; no history, no PR code from JARVIS.
+          fetch-depth: 1
+
+      - name: Repo brain declaration
+        if: inputs.pr != 0
+        env:
+          GH_TOKEN: ${{ secrets.KFIT_APP_TOKEN }}
+        run: |
+          set -euo pipefail
+          # check_brain.py diffs against origin/main and reads base files at
+          # the merge base. The checkout above is a detached head with
+          # credentials stripped (persist-credentials: false), so fetch main
+          # explicitly; the token travels in a per-command header only —
+          # nothing is written to .git/config, where the PR's own code could
+          # find it.
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic $auth" \
+            fetch -q origin +refs/heads/main:refs/remotes/origin/main
+          python3 jarvis/service/scripts/check_brain.py \
+            --pr "${{ inputs.pr }}" --repo-dir . --repo "$PRIVATE_REPO"
+
+      # Left in the workspace, the JARVIS checkout's app would be analyzed with this one.
+      - name: Remove the brain checker checkout
+        run: rm -rf jarvis
+      - name: Secret scan (no hardcoded credentials in lib/, test/, or workflows)
+        run: |
+          # HF tokens, GitHub PATs, AWS keys, Google/Gemini API keys, private keys.
+          # Covers lib/ + test/ (Dart source/tests) AND .github/ (CI workflows) —
+          # the 2026-07-04 incident (a full Android signing keystore + its
+          # plaintext password committed directly in build_apk.yml) would NOT have
+          # been caught by a lib/-only scan, since it lived in a workflow file.
+          PATTERN='hf_[A-Za-z0-9]{30}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+          # Lines tagged `gate-allow-token` are intentional, allowlisted bundled
+          # credentials (e.g. the gated HF model-download token) — any OTHER match fails.
+          if grep -rEn "$PATTERN" lib/ test/ .github/ | grep -v 'gate-allow-token'; then
+            echo "::error::Hardcoded credential detected. Move it to a GitHub Actions secret, or tag the line // gate-allow-token if it is an intentional bundled token."
+            exit 1
+          fi
+          echo "✅ No unexpected hardcoded credentials in lib/, test/, or .github/"
+
+      - name: Keystore regression guard (no signing material committed)
+        run: |
+          # Regression guard for the exact 2026-07-04 incident: a base64 PKCS12
+          # keystore blob and its plaintext password/alias were hardcoded directly
+          # in build_apk.yml. Both now come from ANDROID_KEYSTORE_BASE64 /
+          # ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS secrets — this fails the
+          # build if either pattern ever reappears in committed source.
+          if git ls-files | grep -qE '\.(jks|keystore|p12|pfx)$'; then
+            echo "::error::A keystore file (*.jks/*.keystore/*.p12/*.pfx) is tracked in git. Signing keys must never be committed — use ANDROID_KEYSTORE_BASE64 instead."
+            exit 1
+          fi
+          if grep -rEn '"MII[A-Za-z0-9+/=]{100,}' .github/ 2>/dev/null; then
+            echo "::error::A base64 blob matching a PKCS12/DER keystore preamble (MII...) is hardcoded in a workflow file. Keystores must only be injected via the ANDROID_KEYSTORE_BASE64 secret."
+            exit 1
+          fi
+          if grep -rEn '(storePassword|keyPassword)=[A-Za-z0-9]' .github/ 2>/dev/null | grep -vE '\$\{\{ secrets\.|\$ANDROID_'; then
+            echo "::error::A literal (non-secret) storePassword/keyPassword value is hardcoded in a workflow file. Use \${{ secrets.ANDROID_KEYSTORE_PASSWORD }} instead."
+            exit 1
+          fi
+          echo "✅ No signing material committed"
+
+      - name: App identity guard (applicationId + namespace pinned)
+        run: |
+          F=.github/workflows/build_apk.yml
+          grep -q 'applicationId "com.example.karthik_fitness"' "$F" || { echo "::error::applicationId must stay com.example.karthik_fitness (changing it orphans every install)."; exit 1; }
+          grep -q 'namespace "com.example.karthik_fitness"' "$F"     || { echo "::error::namespace must stay com.example.karthik_fitness (must match committed .kt package)."; exit 1; }
+          echo "✅ App identity pinned"
+
+      - name: Author identity guard (no AI attribution)
+        run: |
+          # Rule 18: Karthik is the sole author and contributor. GitHub reads
+          # Co-Authored-By trailers and lists whoever they name in the repo's
+          # Contributors graph — which is public-facing on kfit, and is why the
+          # public repo's history had to be squashed once already.
+          #
+          # Nothing enforced this before. The rule was written down, and the
+          # only thing standing between it and main was remembering it; the
+          # documentation asserted a guard that did not exist in any workflow.
+          #
+          # Scoped to the PR's OWN commits (base..head), never the whole
+          # history. kfit-app carries ~190 older commits with these trailers —
+          # known, accepted, and deliberately left alone — so a history-wide
+          # scan would fail every PR forever and be switched off within a day.
+          RANGE="${{ inputs.base }}..${{ inputs.sha }}"
+
+          if git log --format='%B' "$RANGE" \
+               | grep -inE '^[[:space:]]*co-authored-by:.*(claude|anthropic|copilot|openai|gpt-|gemini)'; then
+            echo "::error::A commit in this PR credits an AI as co-author. GitHub counts that as a real repository contributor. Remove the trailer (git rebase -i, or git commit --amend) and force-push."
+            exit 1
+          fi
+
+          # The author/committer lines themselves, for the same reason. Bots
+          # that legitimately open PRs (Dependabot) are not matched: this looks
+          # for AI assistant identities, not for automation in general.
+          if git log --format='%an <%ae>%n%cn <%ce>' "$RANGE" \
+               | grep -inE '(claude|anthropic|copilot|openai)'; then
+            echo "::error::A commit in this PR is authored or committed by an AI identity. Re-author it as Karthik and force-push."
+            exit 1
+          fi
+          echo "✅ No AI attribution in this PR's commits"
+
+      # The daily triage's own scripts (tools/telemetry/: diagnosis, AI fix,
+      # CI repair). Until this step their tests ran only inside the triage
+      # itself, the morning after a change had merged, so a broken triage
+      # change merged green. Fast and Flutter-free, so it runs before the
+      # toolchain setup (Rule 24). The tests are offline: no secret is in env.
+      - name: Set up Node.js
+        if: steps.changed.outputs.telemetry == 'true'
+        uses: actions/setup-node@v5
+        with:
+          node-version: 20
+
+      - name: Test the triage scripts
+        if: steps.changed.outputs.telemetry == 'true'
+        run: node --test tools/telemetry/telemetry.test.js
+
+      - name: Hand over what failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kfit-${{ inputs.pr }}-guards
+          path: ${{ runner.temp }}/gate/step.txt
+          if-no-files-found: ignore
+          retention-days: 1
+          overwrite: true
+
+  analyze:
+    name: Analyze
+    needs: guards
+    # Only an explicit 'false' leaves it out.
+    if: needs.guards.outputs.code != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *tools
+      - &source
+        name: Check out the private source
+        uses: actions/checkout@v7
+        with:
+          repository: Karthik77-kk/kfit-app
+          ref: ${{ inputs.sha }}
+          path: app
+          token: ${{ secrets.KFIT_APP_TOKEN }}
+          persist-credentials: false
+      - &flutter
+        name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.44.0"
+          channel: stable
+          cache: true
+      - &pubcache
+        name: Cache pub packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.pub-cache
+          key: pub-${{ runner.os }}-${{ hashFiles('app/pubspec.lock') }}
+          restore-keys: pub-${{ runner.os }}-
+      - &pubget
+        name: Install dependencies
+        working-directory: app
+        shell: bash ../tools/.github/scripts/kfit_gate/captured.sh {0}
+        run: flutter pub get
+      - name: Analyze
+        working-directory: app
+        run: |
+          python3 -I ../tools/.github/scripts/kfit_gate/gate.py run --stage "flutter analyze" -- \
+            flutter analyze --no-fatal-infos
+      - name: Hand over what failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kfit-${{ inputs.pr }}-analyze
+          path: ${{ runner.temp }}/gate
+          if-no-files-found: ignore
+          retention-days: 1
+          overwrite: true
+
+  tests:
+    name: Tests (${{ matrix.share }})
+    needs: guards
+    if: needs.guards.outputs.code != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        # Four and not more: the account's 20 machines are shared with JARVIS's checks.
+        share: ['1/4', '2/4', '3/4', '4/4']
+    steps:
+      - *tools
+      - *source
+      - *flutter
+      - *pubcache
+      - *pubget
+      # Whole files are shared out, so every test runs exactly once. The verdict checks
+      # that the parts add up to all files before it believes the coverage.
+      - name: Test
+        working-directory: app
+        env:
+          SHARE: ${{ matrix.share }}
+        run: |
+          mapfile -t files < <(python3 -I ../tools/.github/scripts/jarvis_gate/split_tests.py --root test --glob '*_test.dart' --share "$SHARE")
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::No test files in part $SHARE."; exit 1; }
+          python3 -I ../tools/.github/scripts/kfit_gate/gate.py run --stage "flutter test" -- \
+            flutter test --coverage "${files[@]}"
+          python3 -I ../tools/.github/scripts/kfit_gate/gate.py coverage --share "$SHARE" --files "${#files[@]}"
+      - name: Hand over the coverage, or what failed
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kfit-${{ inputs.pr }}-tests ${{ strategy.job-index }}
+          path: ${{ runner.temp }}/gate
+          if-no-files-found: ignore
+          retention-days: 1
+          overwrite: true
+
+  android:
+    name: Compile Android
+    needs: guards
+    if: needs.guards.outputs.android != 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - *tools
+      - *source
+      - name: Set up Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - *flutter
+      - *pubcache
+      - *pubget
+      - name: Compile Android (Kotlin + Resources)
+        working-directory: app
+        shell: bash ../tools/.github/scripts/kfit_gate/captured.sh {0}
+        run: flutter build apk --debug --target-platform android-arm64
+      - name: Hand over what failed
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: kfit-${{ inputs.pr }}-android
+          path: ${{ runner.temp }}/gate
+          if-no-files-found: ignore
+          retention-days: 1
+          overwrite: true
+
+  # always(): a failed or cancelled run must still report, or the PR waits on "pending".
+  # Runs nothing of the PR, on a machine that never did.
+  verdict:
+    name: Verdict
+    needs: [guards, analyze, tests, android]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - *tools
+      - name: Get what the checks handed over
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: kfit-${{ inputs.pr }}-*
+          path: parts
+      - name: Work out the verdict
+        id: verdict
+        if: always()
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          COVERAGE_MIN: "80"
+        run: |
+          mkdir -p parts
+          python3 -I tools/.github/scripts/kfit_gate/gate.py verdict parts >> "$GITHUB_OUTPUT"
+      - name: Report the verdict back to the private PR
+        if: always() && inputs.report
+        env:
+          GH_TOKEN: ${{ secrets.KFIT_APP_TOKEN }}
+          STATE: ${{ steps.verdict.outputs.state }}
+        run: |
+          case "$STATE" in
+            success) DESC="Passed on the public runner" ;;
+            error)   DESC="Cancelled" ;;
+            *) STATE=failure; DESC="Failed — see the run log" ;;
+          esac
+          gh api -X POST "repos/$PRIVATE_REPO/statuses/${{ inputs.sha }}" \
+            -f state="$STATE" \
+            -f context="$CONTEXT" \
+            -f description="$DESC" \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+      # The last step of the last job: JARVIS reads the end of the failed jobs' log.
+      - name: The result of every check
+        if: always()
+        env:
+          STATE: ${{ steps.verdict.outputs.state }}
+        run: python3 -I tools/.github/scripts/kfit_gate/gate.py explain parts
