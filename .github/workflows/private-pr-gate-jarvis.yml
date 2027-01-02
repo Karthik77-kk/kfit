@@ -216,7 +216,7 @@ jobs:
     if: needs.discover.outputs.any == 'true'
     strategy:
       fail-fast: false
-      # Each PR takes up to 13 machines and the account has 20: a second big PR waits for
+      # Each PR takes up to 14 machines at once and the account has 20: a second big PR waits for
       # machines, not for a slot here (record 0622).
       max-parallel: 4
       matrix: ${{ fromJson(needs.discover.outputs.matrix) }}

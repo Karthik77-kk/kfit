@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import io
 import json
@@ -17,6 +18,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -33,7 +35,7 @@ def load(name: str):
     return module
 
 
-split_tests, verdict, parcel = load("split_tests"), load("verdict"), load("parcel")
+split_tests, verdict, parcel, app_inputs = (load(n) for n in ("split_tests", "verdict", "parcel", "app_inputs"))
 
 
 def workflow(name: str) -> dict:
@@ -192,6 +194,36 @@ class Parcel(TempDir):
         self.assertEqual(sorted(parcel.unpack(parcel.pack(folder), out)), sorted(good))
         self.assertEqual((out / "failures.md").read_text(encoding="utf-8"), "failures.md")
 
+    def test_a_hiccup_is_tried_again_and_a_real_failure_ends(self):
+        calls = []
+
+        def run(failures):
+            def fake(*_args, **_kwargs):
+                calls.append(1)
+                if len(calls) <= failures:
+                    raise subprocess.CalledProcessError(1, "gh")
+                return mock.Mock(stdout="ok")
+            calls.clear()
+            with mock.patch.object(parcel.subprocess, "run", fake), mock.patch.object(parcel.time, "sleep"):
+                return parcel._gh("x")
+        self.assertEqual(run(2), "ok")
+        with self.assertRaises(subprocess.CalledProcessError):
+            run(99)
+        self.assertEqual(len(calls), 1 + len(parcel.RETRY_WAITS))
+
+    def test_one_unreadable_parcel_does_not_stop_the_others(self):
+        ids = self.tmp / "ids"
+        for name, content in (("a", "0" * 40), ("b", "not an id"), ("c", "1" * 40)):
+            (ids / name).mkdir(parents=True)
+            (ids / name / "parcel-id").write_text(content, encoding="utf-8")
+        (self.tmp / "gate").mkdir()
+        (self.tmp / "gate" / "failures.md").write_text("why", encoding="utf-8")
+        good = base64.b64encode(parcel.pack(self.tmp / "gate")).decode("ascii")
+        answers = {"0" * 40: "bm90IGEgdGFy", "1" * 40: good}
+        with mock.patch.object(parcel, "_gh", lambda path, *_: answers[path.rsplit("/", 1)[1]]):
+            parcel.receive("o/r", ids, self.tmp / "out")
+        self.assertEqual((self.tmp / "out" / "c" / "failures.md").read_text(encoding="utf-8"), "why")
+
     def test_a_hostile_parcel_writes_nothing_outside(self):
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
@@ -205,6 +237,40 @@ class Parcel(TempDir):
         out = self.tmp / "a" / "b"
         self.assertEqual(parcel.unpack(buffer.getvalue(), out), [])
         self.assertEqual([p for p in self.tmp.rglob("*") if p.is_file()], [])
+
+
+class AppInputs(TempDir):
+    LIST = 'A = "apps/mobile"\nAPP_INPUTS = (\n    A,\n    "service/scripts/setup.py",  # why\n)\n'
+
+    def checkout(self, plan: str) -> Path:
+        root = self.tmp / "jarvis"
+        for name in ("apps/mobile/lib/a.dart", "apps/mobile/test/a_test.dart", "apps/other.txt", "service/daemon.py",
+                     "service/scripts/setup.py", "docs/x.md", "README.md", ".git/HEAD"):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("x", encoding="utf-8")
+        (root / app_inputs.LIST_FILE).write_text(plan, encoding="utf-8")
+        return root
+
+    def left(self, root):
+        return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+
+    def test_only_the_listed_files_stay(self):
+        root = self.checkout(self.LIST)
+        self.assertEqual(app_inputs.main([str(root)]), 0)
+        self.assertEqual(self.left(root), [".git/HEAD", "apps/mobile/lib/a.dart", "apps/mobile/test/a_test.dart",
+                                           "service/scripts/setup.py"])
+
+    def test_a_commit_without_the_list_stays_whole(self):
+        root = self.checkout("APP_DIR = 'apps/mobile'\n")
+        before = self.left(root)
+        self.assertEqual(app_inputs.main([str(root)]), 0)
+        self.assertEqual(self.left(root), before)
+
+    def test_the_list_is_read_and_never_run(self):
+        self.assertIsNone(app_inputs.read_list("import os\nos.abort()\n"))
+        with self.assertRaises(ValueError):
+            app_inputs.read_list("APP_INPUTS = (open('x'),)")
 
 
 class Wiring(unittest.TestCase):
@@ -226,6 +292,13 @@ class Wiring(unittest.TestCase):
             elif name != "verdict":
                 self.assertNotIn("if", job, name)
             self.assertNotIn("continue-on-error", job, name)
+
+    def test_the_apps_checks_see_only_what_they_are_known_to_read(self):
+        for job in verdict.PLANNED:
+            runs = [s.get("run", "") or s.get("uses", "") for s in self.steps(job)]
+            pruned = next(i for i, r in enumerate(runs) if "app_inputs.py" in r)
+            flutter = next(i for i, r in enumerate(runs) if "flutter-action" in r)
+            self.assertLess(pruned, flutter, job)
 
     def test_every_share_is_there_once(self):
         coverage = next(s["run"] for s in self.steps("verdict") if s.get("id") == "coverage")

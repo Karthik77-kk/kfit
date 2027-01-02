@@ -24,12 +24,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 from typing import List, Sequence
 
 MAX_PACKED = 30 * 1024 * 1024
 MAX_FILE = 60 * 1024 * 1024
 MAX_FILES = 400
+RETRY_WAITS = (3, 10, 20)  # seconds
 _NAME = re.compile(r"(?:logs/[A-Za-z0-9_]+\.log|screenshots/[^/\\]+\.png|failures\.md|"
                    r"(?:python|dart)-coverage\.(?:xml|info)|timings\.(?:xml|json))\Z")
 _ID = re.compile(r"[0-9a-f]{40}\Z")
@@ -64,8 +66,16 @@ def unpack(data: bytes, out: Path) -> List[str]:
 
 
 def _gh(*args: str) -> str:
-    return subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True,
-                          stdin=subprocess.DEVNULL).stdout
+    """One GitHub call, tried again after a hiccup: it must not turn a good check red."""
+    for wait in (*RETRY_WAITS, None):
+        try:
+            return subprocess.run(["gh", "api", *args], check=True, capture_output=True, text=True,
+                                  stdin=subprocess.DEVNULL, timeout=120).stdout
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            if wait is None:
+                raise
+            time.sleep(wait)
+    raise AssertionError("unreachable")
 
 
 def send(repo: str, folder: Path, id_file: Path) -> None:
@@ -94,7 +104,7 @@ def receive(repo: str, ids: Path, out: Path) -> None:
             content = _gh(f"repos/{repo}/git/blobs/{sha}", "--jq", ".content")
             count = len(unpack(base64.b64decode(content), out / part))
             print(f"{part}: {count} file(s)")
-        except (subprocess.CalledProcessError, tarfile.TarError, OSError, ValueError, EOFError) as exc:
+        except (subprocess.SubprocessError, tarfile.TarError, OSError, ValueError, EOFError) as exc:
             print(f"{part}: could not be read ({type(exc).__name__})")
 
 
